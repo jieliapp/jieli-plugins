@@ -1,0 +1,19 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "jieli",
+  "displayName": "Jieli Sync",
+  "version": "0.1.0",
+  "description": "Sync Antigravity sessions to Jieli threads, redact secrets, search and read prior threads, and attach Jieli-Thread trailers to commits.",
+  "author": {
+    "name": "Jieli",
+    "url": "https://jieli.app"
+  },
+  "homepage": "https://jieli.app",
+  "repository": "https://github.com/jieliapp/plugins",
+  "logo": "assets/logo.png",
+  "suggestedPrompts": [
+    "Read this Jieli thread.",
+    "Search my synced Antigravity threads.",
+    "Create a handoff prompt for the current session."
+  ]
+}

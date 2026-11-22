@@ -15,6 +15,8 @@ jobs:
       - run: npm ci
       - run: node --test plugins/claude-code/tests/runtime-node.test.mjs
       - run: node --test plugins/codex/tests/*.test.mjs
+      - run: npm run build:antigravity
+      - run: node --test plugins/antigravity/tests/runtime-node.test.mjs
       - run: npm run test:history
 
   codex-titles:

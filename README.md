@@ -22,6 +22,21 @@ codex plugin add jieli@jieliapp
 
 Then enable the plugin and trust its hooks with `/hooks`.
 
+## Antigravity Install
+
+Run in your shell to install directly from this repository:
+
+```bash
+agy plugin install https://github.com/jieliapp/plugins/tree/main/plugins/antigravity
+```
+
+For marketplace / archive distribution, `.antigravity-plugin/marketplace.json` points to the deterministic bundle `dist/jieli-antigravity.zip` (rebuilt via `npm run build:antigravity`). Validate locally with:
+
+```bash
+agy plugin validate ./plugins/antigravity --strict
+agy plugin validate ./dist/jieli-antigravity.zip --strict
+```
+
 Codex title synchronization uses the installed `codex app-server` API (verified
 with Codex 0.165.0). Keep `codex` on your PATH, including on Windows; no separate
 `sqlite3` installation is needed. Codex resolves its own database configuration.
@@ -70,8 +85,9 @@ Both commands upload existing Claude Code and Codex sessions using the configura
 
 - Syncs Claude Code sessions to Jieli threads.
 - Syncs local Codex sessions to Jieli threads.
+- Syncs Google Antigravity (`agy`) sessions to Jieli threads.
 - Uploads pasted local images as Jieli attachments.
-- Adds best-effort `Jieli-Thread` trailers to simple Claude Code and Codex `git commit` commands.
+- Adds best-effort `Jieli-Thread` trailers to simple Claude Code, Codex, and Antigravity `git commit` commands.
 - Provides the `jieli-read-thread` skill for reading known Jieli thread links or ids.
 - Provides the `jieli-find-thread` skill for searching synced Jieli threads by keywords, repo, file, topic, or clues.
 - Provides the `handoff` skill for creating a paste-ready continuation prompt for a fresh agent, including the current Jieli thread id and URL when available.

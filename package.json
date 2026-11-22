@@ -5,6 +5,7 @@
   "scripts": {
     "sync": "node scripts/history-sync.mjs",
     "build:history": "node scripts/build-history.mjs",
+    "build:antigravity": "node scripts/build-antigravity-bundle.mjs",
     "test:history": "npm run build:history && node --test tests/history-sync.test.mjs"
   },
   "devDependencies": {
