@@ -11,10 +11,10 @@
         "url": "https://jieli.app"
       },
       "homepage": "https://jieli.app",
-      "repository": "https://github.com/jieliapp/plugins",
+      "repository": "https://github.com/jieliapp/jieli-plugins",
       "source": {
         "url": "https://jieli.app/jieli-antigravity.zip",
-        "sha256": "96359dfadf9b3b0fdcf7763bb866a1dd40496125a82612df012b93ae909b1f4b"
+        "sha256": "854643fcad45e091219aa5aaaa62de89a84c905ec4efc03c5db12cecc40b1a04"
       }
     }
   ]

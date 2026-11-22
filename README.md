@@ -27,7 +27,7 @@ Then enable the plugin and trust its hooks with `/hooks`.
 Run in your shell to install directly from this repository:
 
 ```bash
-agy plugin install https://github.com/jieliapp/plugins/tree/main/plugins/antigravity
+agy plugin install https://github.com/jieliapp/jieli-plugins/tree/main/plugins/antigravity
 ```
 
 For marketplace / archive distribution, `.antigravity-plugin/marketplace.json` points to the deterministic bundle `dist/jieli-antigravity.zip` (rebuilt via `npm run build:antigravity`). Validate locally with:
