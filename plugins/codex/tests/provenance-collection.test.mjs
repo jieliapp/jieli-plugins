@@ -75,11 +75,11 @@ function fixture(t) {
     cwd,
     git,
     commit,
-    collect: (messages) =>
+    collect: (messages, workspace = temp) =>
       collectGitEvidence({
         provider: "codex",
         sessionId: "test",
-        cwd: temp,
+        cwd: workspace,
         messages,
         cacheDir: join(temp, "cache"),
       }),
@@ -365,6 +365,119 @@ for (const outcome of ["success", "success without errexit", "push fails", "prec
     poll.content[0].input.session_id = 456;
     assert.deepEqual(fixtureRepo.collect([...partial, poll, terminal]).commit_references, []);
   }
+});
+
+test("verifies a real heredoc commit followed by independent Git inspection", (t) => {
+  const repo = fixture(t);
+  repo.commit("base");
+  writeFileSync(join(repo.cwd, "file.txt"), "updated\n");
+  repo.git("-C", repo.cwd, "add", "file.txt");
+  const command = "git diff --cached --check && git commit -F - <<'MESSAGE'\nfeat: collected input\nMESSAGE\n git status --short --branch; git log -1 --format='%h %s'";
+  const candidate = call("inspection", repo.cwd);
+  candidate.content[0].input = { cmd: command };
+  candidate.timestamp_ms = Date.now();
+  const executed = spawnSync("/bin/sh", ["-c", command], { cwd: repo.cwd, encoding: "utf8" });
+  const terminal = { ...result("inspection", executed.stdout, executed.status), timestamp_ms: Date.now() };
+  assert.equal(executed.status, 0, executed.stderr);
+  const sha = repo.git("-C", repo.cwd, "rev-parse", "HEAD");
+  const later = spawnSync("/bin/sh", ["-c", "updates=0; while [ \"$updates\" -lt 257 ]; do git reset --soft HEAD || exit; updates=$((updates + 1)); done"],
+    { cwd: repo.cwd, encoding: "utf8" });
+  assert.equal(later.status, 0, later.stderr);
+  const messages = [user("request"), candidate, terminal];
+  const evidence = repo.collect(messages, repo.cwd);
+  assert.equal(evidence.commits_complete, true);
+  assert.deepEqual(evidence.commits.map(claim => [claim.commit_sha, claim.commit_tool_use_id, claim.commit_message_id, claim.start_message_id, claim.end_message_id]),
+    [[sha, "inspection", "inspection", "request", "inspection:result"]]);
+  assert.deepEqual(evidence.commit_references, []);
+
+  for (const [label, changedCall, changedTerminal] of [
+    ["missing timestamps", { ...candidate, timestamp_ms: undefined }, terminal],
+    ["commit before call", { ...candidate, timestamp_ms: terminal.timestamp_ms + 1000 }, { ...terminal, timestamp_ms: terminal.timestamp_ms + 2000 }],
+    ["commit after result", { ...candidate, timestamp_ms: candidate.timestamp_ms - 2000 }, { ...terminal, timestamp_ms: candidate.timestamp_ms - 1000 }],
+    ["different subject", candidate, { ...result("inspection", executed.stdout.replace(/(\[[^\n]+\] )feat: collected input/, "$1another subject")), timestamp_ms: terminal.timestamp_ms }],
+    ["duplicate output", candidate, { ...result("inspection", `${executed.stdout}\n${executed.stdout}`), timestamp_ms: terminal.timestamp_ms }],
+  ]) {
+    assert.deepEqual(repo.collect([user("request"), changedCall, changedTerminal], repo.cwd).commits, [], label);
+  }
+
+  const otherWorktree = join(repo.temp, "other-worktree");
+  repo.git("-C", repo.cwd, "worktree", "add", "--detach", otherWorktree, sha);
+  assert.deepEqual(repo.collect(messages, otherWorktree).commits, [], "the same tool input and warm cache cannot leak evidence to another worktree");
+});
+
+test("a failed staging check followed by Git inspection does not claim an old commit", (t) => {
+  const repo = fixture(t);
+  const old = repo.commit("base");
+  writeFileSync(join(repo.cwd, "file.txt"), "trailing whitespace \n");
+  repo.git("-C", repo.cwd, "add", "file.txt");
+  const candidate = call("skipped-inspection", repo.cwd);
+  const command = "git diff --cached --check && git commit -F - <<'MESSAGE'\nnew commit\nMESSAGE\ngit status --short --branch; git log -1 --format='%h %s'";
+  candidate.content[0].input.cmd = command;
+  candidate.timestamp_ms = Date.now();
+  const executed = spawnSync("/bin/sh", ["-c", command], { cwd: repo.cwd, encoding: "utf8" });
+  const completedAt = Date.now();
+  assert.equal(executed.status, 0, executed.stderr);
+  assert.match(executed.stdout, /trailing whitespace/);
+  assert.match(executed.stdout, new RegExp(`^${old.sha.slice(0, 7)} base$`, "m"));
+  assert.equal(repo.git("-C", repo.cwd, "rev-parse", "HEAD"), old.sha);
+  for (const stdout of [executed.stdout, `${old.output}\n${executed.stdout}`]) {
+    const terminal = { ...result("skipped-inspection", stdout), timestamp_ms: completedAt };
+    assert.deepEqual(repo.collect([user("request"), candidate, terminal]).commits, []);
+  }
+});
+
+test("an unconfirmed inspection batch keeps its existing commit reference", (t) => {
+  const repo = fixture(t);
+  repo.commit("base");
+  const command = "git commit --allow-empty -m historical; git status --short";
+  const candidate = call("unconfirmed-inspection", repo.cwd);
+  candidate.content[0].input.cmd = command;
+  candidate.timestamp_ms = Date.now();
+  const executed = spawnSync("/bin/sh", ["-c", command], {
+    cwd: repo.cwd, encoding: "utf8", env: { ...process.env, GIT_COMMITTER_DATE: "2000-01-01T00:00:00Z" },
+  });
+  const terminal = { ...result("unconfirmed-inspection", executed.stdout, executed.status), timestamp_ms: Date.now() };
+  assert.equal(executed.status, 0, executed.stderr);
+  const captured = repo.collect([user("request"), candidate, terminal]);
+  assert.deepEqual(captured.commits, []);
+  assert.deepEqual(captured.commit_references.map(claim => claim.commit_sha), [repo.git("-C", repo.cwd, "rev-parse", "HEAD")]);
+});
+
+for (const timing of ["reflog", "trailer", "different chat"]) test(`a commit in an arbitrary shell batch links by ${timing} without becoming verified`, t => {
+  const repo = fixture(t);
+  repo.commit("base");
+  const command = `if git diff --quiet; then git -c core.quotepath=false commit --allow-empty -m one --trailer 'Jieli-Thread: https://jieli.app/threads/T-${timing === "different chat" ? "other" : "test"}'; fi\ngit commit --allow-empty -m two\ncd .; false`;
+  const candidate = call("custom-batch", repo.cwd);
+  candidate.content[0].input.cmd = command;
+  const start = Date.now();
+  const executed = spawnSync("/bin/sh", ["-c", command], { cwd: repo.cwd, encoding: "utf8" });
+  const terminal = result("custom-batch", executed.stdout, executed.status);
+  if (timing === "reflog") { candidate.timestamp_ms = start; terminal.timestamp_ms = Date.now(); }
+  assert.equal(executed.status, 1, executed.stderr);
+  const first = repo.git("-C", repo.cwd, "rev-parse", "HEAD^");
+  const second = repo.git("-C", repo.cwd, "rev-parse", "HEAD");
+  const captured = repo.collect([user("request"), candidate, terminal]);
+  assert.deepEqual(captured.commits, []);
+  const expected = timing === "reflog" ? [first, second] : timing === "trailer" ? [first] : [];
+  assert.deepEqual(captured.commit_references.map(claim => [claim.commit_sha, claim.commit_tool_use_id, claim.end_message_id]),
+    expected.map(sha => [sha, "custom-batch", "custom-batch:result"]));
+});
+
+test('a batch changing directories links commits in both worktrees sharing its objects', t => {
+  const repo = fixture(t);
+  repo.commit('base');
+  const other = join(repo.temp, 'other');
+  repo.git('-C', repo.cwd, 'worktree', 'add', '-b', 'other', other);
+  const command = `git commit --allow-empty -m first --trailer 'Jieli-Thread: https://jieli.app/threads/T-test'; cd ../other && git --no-pager commit --allow-empty -m second; false`;
+  const candidate = call('worktrees', repo.cwd);
+  candidate.content[0].input.cmd = command;
+  candidate.timestamp_ms = Date.now();
+  const executed = spawnSync('/bin/sh', ['-c', command], { cwd: repo.cwd, encoding: 'utf8' });
+  const terminal = { ...result('worktrees', executed.stdout, executed.status), timestamp_ms: Date.now() };
+  assert.equal(executed.status, 1);
+  const evidence = repo.collect([candidate, terminal]);
+  assert.deepEqual(evidence.commits, []);
+  assert.deepEqual(evidence.commit_references.map(claim => claim.commit_sha), [repo.git('-C', repo.cwd, 'rev-parse', 'HEAD'), repo.git('-C', other, 'rev-parse', 'HEAD')]);
 });
 
 for (const finish of ["success", "wrong session", "failure"]) test(`cherry-pick with piped checks and repeated polls: ${finish}`, (t) => {

@@ -28,13 +28,34 @@ function script(source) {
   } catch { return null; }
 }
 
+function gitInvocation(args, cwd, detect = false) {
+  let dir = cwd, configured = false, index = 0, knownDir = true;
+  while (index < args.length) {
+    const option = args[index];
+    if (option === '-C' || option === '-c') {
+      if (!args[index + 1]) return null;
+      if (option === '-C') dir = resolve(dir, args[index + 1]);
+      else configured = true;
+      index += 2;
+    } else if (detect && ['-p', '--paginate', '-P', '--no-pager', '--no-replace-objects', '--no-lazy-fetch', '--no-optional-locks', '--no-advice', '--bare', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'].includes(option)) {
+      if (option === '--bare') knownDir = false;
+      index++;
+    } else if (detect && ['--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source', '--exec-path'].includes(option?.split('=', 1)[0])) {
+      knownDir = false;
+      index += option.includes('=') ? 1 : 2;
+    } else break;
+  }
+  return { dir, knownDir, configured, index, action: args[index], options: args.slice(index + 1) };
+}
+
 // Keep option boundaries identical for collection and trailer insertion: a
 // message/file/trailer value named "--" is not the pathspec separator.
-function commitOptions(args) {
+function commitOptions(args, { trailerOnly = false } = {}) {
   let amend = false, hasTrailer = false, pathspec = -1, stdin = false;
   const jieliTrailer = /(?:^|\r?\n)[\t ]*Jieli-Thread[\t ]*[:=]/i;
   for (let i = 0; i < args.length; i++) {
     const arg = args[i];
+    if (trailerOnly && ["-q", "--quiet"].includes(arg)) continue;
     if (arg === "--") { pathspec = i; break; }
     if (["-m", "--message", "-F", "--file", "-am", "--trailer"].includes(arg)) {
       if (args[i + 1] === undefined) return null;
@@ -74,23 +95,20 @@ export function injectTrailer(source, trailer) {
     if (node.type === "AndOr") return node.operators.every(op => op === "&&") && node.commands.every(visit);
     // Reuse the collector's bounded read-only-loop proof. Parse at most once
     // more for the whole script; never rewrite dynamic commands inside loops.
-    if (node.type === "For") return loopsAllowed ??= Boolean(commitCommands({ cmd: source }, ".")?.length);
+    if (node.type === "For") return loopsAllowed ??= Boolean(commitCommands(ast, ".")?.length);
     if (node.type !== "Command") return false;
     if (literal(node.name) !== "git") return true;
     if (node.prefix.length) return false;
     const words = node.suffix.filter(part => part.type === "Word");
     const args = words.map(word => literal(word));
     if (args.some(arg => arg === null)) return false;
-    let i = 0;
-    while (args[i] === "-C" || args[i] === "-c") {
-      if (!args[i + 1]) return false;
-      i += 2;
-    }
-    if (args[i] !== "commit") return true;
-    const options = commitOptions(args.slice(i + 1));
+    const invocation = gitInvocation(args, ".");
+    if (!invocation) return false;
+    if (invocation.action !== "commit") return true;
+    const options = commitOptions(invocation.options, { trailerOnly: true });
     if (!options) return false;
     if (options.hasTrailer) return true;
-    const separator = options.pathspec >= 0 ? words[i + 1 + options.pathspec] : null;
+    const separator = options.pathspec >= 0 ? words[invocation.index + 1 + options.pathspec] : null;
     // Inserting after the last argument also handles interleaved redirections;
     // no option is ever inserted between -m/-F and its value.
     insertions.push(separator ? { pos: separator.pos, before: true } : { pos: words.at(-1).end, before: false });
@@ -107,13 +125,12 @@ export function injectTrailer(source, trailer) {
 
 // Accept deterministic success chains, not an interpreter for arbitrary shell.
 // The caller still requires completed output and verifies each Git object.
-export function commitCommands(input, cwd, { reference = false } = {}) {
-  const source = input.cmd ?? input.command;
-  const ast = script(source);
+function commitCommands(ast, cwd, policy = "execution") {
+  const reference = policy === "reference", inspection = policy === "inspection";
   if (!ast) return null;
   const commands = [];
   let errexit = false;
-  let currentDir = resolve(cwd, input.workdir || input.cwd || ".");
+  let currentDir = cwd;
   let loopSeen = false;
   let preparationSeen = false, endsInProducer = false;
   let followUpSeen = false;
@@ -127,11 +144,11 @@ export function commitCommands(input, cwd, { reference = false } = {}) {
         node.commands.every(child => visit(child, { piped, readOnly, variables, directorySafe }));
     }
     if (node.type === "Pipeline") {
-      return !reference && !node.prefixes.length && node.operators.every(op => op === "|") &&
+      return !reference && !inspection && !node.prefixes.length && node.operators.every(op => op === "|") &&
         node.commands.every(child => visit(child, { piped: true, readOnly, variables }));
     }
     if (node.type === "For") {
-      if (reference || readOnly || !errexit || !commands.length || !node.wordlist?.length || node.wordlist.length > 64) return false;
+      if (reference || inspection || readOnly || !errexit || !commands.length || !node.wordlist?.length || node.wordlist.length > 64) return false;
       const key = literal(node.name);
       const values = node.wordlist.map(word => literal(word));
       if (!key || values.some(value => value === null)) return false;
@@ -157,12 +174,12 @@ export function commitCommands(input, cwd, { reference = false } = {}) {
       return true;
     }
     if (executable === "cd") {
-      if (!directorySafe || readOnly || piped || redirects.length || args.length !== 1 || args[0].startsWith("-")) return false;
+      if (inspection || !directorySafe || readOnly || piped || redirects.length || args.length !== 1 || args[0].startsWith("-")) return false;
       currentDir = resolve(currentDir, args[0]);
       return true;
     }
     if (executable !== "git") {
-      if (reference) return false;
+      if (reference || inspection) return false;
       if (["python", "python3"].includes(executable)) {
         if (!topLevel || readOnly || piped || commands.length || args.length !== 1 || args[0] !== "-" || !literalStdin) return false;
         preparationSeen = true;
@@ -171,16 +188,28 @@ export function commitCommands(input, cwd, { reference = false } = {}) {
       return !literalStdin && !readOnly && commands.length > 0 &&
         (["rg", "head"].includes(executable) || (executable === "go" && args[0] === "test"));
     }
-    let dir = currentDir;
-    let i = 0;
-    while (args[i] === "-C" || args[i] === "-c") {
-      if (!args[i + 1]) return false;
-      if (reference && args[i] === "-c") return false;
-      if (args[i] === "-C") dir = resolve(dir, args[i + 1]);
-      i += 2;
+    const invocation = gitInvocation(args, currentDir);
+    if (!invocation || ((reference || inspection) && invocation.configured)) return false;
+    const { dir, action, options } = invocation;
+    if (inspection && action !== "commit") {
+      if (redirects.length) return false;
+      const status = action === "status" && options.every(option => ["--short", "--branch", "--porcelain", "-sb", "-s", "-b"].includes(option));
+      const log = action === "log" && options.length === 2 && options.includes("-1") &&
+        options.some(option => ["--oneline", "--format=%h %s", "--pretty=format:%h %s"].includes(option));
+      const revision = action === "rev-parse" && ["HEAD", "--short HEAD"].includes(options.join(" "));
+      if (status || log || revision) {
+        if (commands.length) followUpSeen = true;
+        return true;
+      }
+      if (commands.length) return false;
+      if (action === "diff") return options.length === 2 && options.includes("--cached") && options.includes("--check");
+      if (action === "add") {
+        const separator = options.indexOf("--");
+        return (separator < 0 ? options : options.slice(0, separator)).every(option =>
+          !option.startsWith("-") || ["-A", "--all", "-u", "--update"].includes(option));
+      }
+      return false;
     }
-    const action = args[i++];
-    const options = args.slice(i);
     if (action === "merge-base" && options.length === 3 && options[0] === "--is-ancestor" && options.slice(1).every(arg => arg && !arg.startsWith("-"))) {
       if (commands.length) followUpSeen = true;
       return !piped && !redirects.length;
@@ -204,6 +233,7 @@ export function commitCommands(input, cwd, { reference = false } = {}) {
     if (readOnly || piped || loopSeen) return false;
     const mode = action === "commit" ? commitOptions(options) : { amend: false };
     if (!mode) return false;
+    if (inspection && (mode.amend || commands.length)) return false;
     if (redirects.length && !(literalStdin && mode.stdin)) return false;
     if (action === "cherry-pick" && options.some(option => option.startsWith("-") && !["--continue", "-x"].includes(option))) return false;
     commands.push({ dir, amend: !reference && mode.amend });
@@ -212,14 +242,14 @@ export function commitCommands(input, cwd, { reference = false } = {}) {
   };
   for (const [index, statement] of ast.commands.entries()) {
     // Without errexit, a later top-level command can mask a failed producer.
-    if (!reference && commands.length && !errexit) return null;
+    if (!reference && !inspection && commands.length && !errexit) return null;
     const before = commands.length;
     if (!visit(statement, { topLevel: true, directorySafe: index === ast.commands.length - 1 || (errexit && statement.command.type !== "AndOr") })) return null;
     // errexit does not abort a nonfinal && list when an earlier operand fails.
     // Only the final list has its success established by the tool exit status.
-    if (!reference && commands.length > before && statement.command.type === "AndOr" && index !== ast.commands.length - 1) return null;
+    if (!reference && !inspection && commands.length > before && statement.command.type === "AndOr" && index !== ast.commands.length - 1) return null;
   }
-  if (reference && !followUpSeen) return null;
+  if ((reference || inspection) && !followUpSeen) return null;
   // Python is opaque preparation. Require the final shell status to belong to
   // a producer (or its && chain), never a following status/inspection command.
   return preparationSeen && !endsInProducer ? null : commands;
@@ -228,39 +258,40 @@ export function commitCommands(input, cwd, { reference = false } = {}) {
 // A separate, weaker observation path. This never upgrades opaque programs to
 // execution evidence; only the strict parser above may do that. All syntax and
 // control-flow decisions come from unbash, including heredoc boundaries.
-export function shellActivity(input, cwd) {
+export function analyzeShell(input, cwd) {
   const ast = script(input.cmd ?? input.command);
+  const directory = resolve(cwd, input.workdir || input.cwd || ".");
+  return { ...shellActivity(ast, directory), candidates: policy => commitCommands(ast, directory, policy) };
+}
+
+function shellActivity(ast, cwd) {
   if (!ast) return { dirs: [], targetDirs: [], producer: true, referenceEligible: false };
   let producer = false;
+  const commitDirs = new Set();
+  const possibleDirs = new Set([cwd]);
   const scan = node => {
     if (node.type === 'Command') {
       const executable = literal(node.name);
       const args = node.suffix.filter(p => p.type === 'Word').map(p => literal(p));
+      if (['cd', 'pushd', 'popd'].includes(executable)) {
+        if (args.length === 1 && args[0] && !args[0].startsWith('-') && executable !== 'popd' && possibleDirs.size < 128) {
+          for (const dir of [...possibleDirs]) possibleDirs.add(resolve(dir, args[0]));
+        } else possibleDirs.clear();
+      }
       if (executable && /^(?:.*\/)?python(?:\d+(?:\.\d+)*)?$/.test(executable)) producer = true;
       if (executable && basename(executable) === 'git') {
-        let i = 0;
-        // Detection only: standard global options locate the subcommand but
-        // do not prove its repository or execution. Keep the strict parser and
-        // reference eligibility unchanged for these unsupported invocations.
-        while (i < args.length) {
-          const arg = args[i];
-          if (arg === null) break;
-          if (['-p', '--paginate', '-P', '--no-pager', '--no-replace-objects', '--no-lazy-fetch', '--no-optional-locks', '--no-advice', '--bare', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs', '--icase-pathspecs'].includes(arg)) {
-            i++;
-          } else if (['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix', '--attr-source'].includes(arg)) {
-            if (args[i + 1] === undefined) break;
-            i += 2;
-          } else if (arg.includes('=') && ['--git-dir', '--work-tree', '--namespace', '--config-env', '--exec-path', '--super-prefix', '--attr-source'].includes(arg.split('=', 1)[0])) {
-            i++;
-          } else break; // Stop at the action, including read-only/help actions.
+        const invocation = gitInvocation(args, cwd, true);
+        if (['commit', 'cherry-pick'].includes(invocation?.action)) producer = true;
+        if (invocation?.action === 'commit' && invocation.knownDir && !node.prefix.length) {
+          for (const dir of possibleDirs) commitDirs.add(dir === cwd ? invocation.dir : gitInvocation(args, dir, true).dir);
         }
-        if (['commit', 'cherry-pick'].includes(args[i])) producer = true;
       }
     }
     forEachChild(node, scan);
   };
   scan(ast);
-  let dir = resolve(cwd, input.workdir || input.cwd || ".");
+  const observedDirs = [...commitDirs];
+  let dir = cwd;
   let errexit = false, eligible = true;
   const dirs = [], targetDirs = [];
   const visit = (node, directorySafe, topLevel = false) => {
@@ -286,15 +317,10 @@ export function shellActivity(input, cwd) {
       return true;
     }
     if (executable === 'git') {
-      let target = dir, i = 0;
-      while (['-C', '-c'].includes(args[i])) {
-        if (!args[i + 1]) return false;
-        if (args[i] === '-C') target = resolve(target, args[i + 1]);
-        // Environment/config overrides can change both repository and output.
-        if (args[i] === '-c') eligible = false;
-        i += 2;
-      }
-      const action = args[i], options = args.slice(i + 1);
+      const invocation = gitInvocation(args, dir);
+      if (!invocation) return false;
+      const { dir: target, configured, action, options } = invocation;
+      if (configured) eligible = false;
       if (!['add', 'commit', 'cherry-pick', 'push', 'diff', 'status', 'remote'].includes(action)) eligible = false;
       if (action === 'commit' && (!commitOptions(options) || node.suffix.some(p => p.type !== 'Word'))) eligible = false;
       if (action === 'cherry-pick' && options.some(a => a.startsWith('-') && !['--continue', '-x'].includes(a))) eligible = false;
@@ -312,8 +338,8 @@ export function shellActivity(input, cwd) {
   };
   for (const [index, statement] of ast.commands.entries()) {
     if (!visit(statement, index === ast.commands.length - 1 || (errexit && statement.command.type !== 'AndOr'), index === 0)) {
-      return { dirs: [], targetDirs: [], producer, referenceEligible: false };
+      return { dirs: [], targetDirs: [], observedDirs, producer, referenceEligible: false };
     }
   }
-  return { dirs, targetDirs, producer, referenceEligible: producer && eligible };
+  return { dirs, targetDirs, observedDirs, producer, referenceEligible: producer && eligible };
 }

@@ -9,7 +9,7 @@ import * as claude from "../../claude-code/scripts/jieli_node.mjs";
 import { withEnv } from "../../test_helpers/runtime.mjs";
 
 for (const [provider, runtime] of [["codex", codex], ["claude", claude]]) {
-  for (const input of ['stdin', 'python']) {
+  for (const input of ['stdin', 'python', 'quiet']) {
     test(`${provider}: ${input} message survives hook, Git and provenance upload payload`, async (t) => {
       const temp = mkdtempSync(join(tmpdir(), 'jieli-input-roundtrip-'));
       t.after(() => rmSync(temp, { recursive: true, force: true }));
@@ -22,7 +22,7 @@ for (const [provider, runtime] of [["codex", codex], ["claude", claude]]) {
       git('config', 'user.name', 'Test');
       git('config', 'user.email', 'test@example.test');
       git('remote', 'add', 'origin', 'git@github.com:acme/input.git');
-      const command = input === 'stdin'
+      const command = input === 'quiet' ? "git commit -q --allow-empty -m 'feat: input' -m 'git commit -m only-data'" : input === 'stdin'
         ? "set -e\ngit commit --allow-empty -F - <<'MSG'\nfeat: input\n\ngit commit -m only-data\nMSG\ngit status --short"
         : "python3 - <<'PY'\nfrom pathlib import Path\nPath('message.txt').write_text('feat: input\\n\\ngit commit -m only-data\\n')\nPY\ngit commit --allow-empty -F message.txt";
       mkdirSync(join(temp, '.jieli'));
@@ -36,6 +36,7 @@ for (const [provider, runtime] of [["codex", codex], ["claude", claude]]) {
         assert.equal(executed.status, 0, executed.stderr);
         assert.equal(git('show', '-s', '--format=%(trailers:key=Jieli-Thread,valueonly)'), 'https://jieli.example.test/threads/T-input');
         assert.match(git('show', '-s', '--format=%B'), /git commit -m only-data/);
+        if (input === 'quiet') { assert.equal(executed.stdout, ''); return; }
         const transcript = join(temp, 'session.jsonl');
         const entries = provider === 'codex' ? [
           { type: 'session_meta', payload: { id: 'input', cwd: temp } },

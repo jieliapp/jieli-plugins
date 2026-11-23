@@ -1,5 +1,5 @@
 // Source for the standalone plugin copies; scripts/build-history.mjs distributes it.
-import { commitCommands, shellActivity } from "./shell_commands.mjs";
+import { analyzeShell } from "./shell_commands.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -280,6 +280,28 @@ export function collectGitEvidence({
   const previousByRemote = new Map();
   const evidence = [];
   const references = [];
+  const worktreeReflogs = new Map();
+  const observedCommit = (root, header, start, end, includeAmends = false) => {
+    if (!worktreeReflogs.has(root)) {
+      const entries = git(root, ["reflog", "show", "--date=unix", "--format=%H%x09%gD%x09%gs", "HEAD"]);
+      const bySubject = new Map();
+      for (const line of (entries ?? "").split("\n")) {
+        const match = /^([a-f0-9]{40})\tHEAD@\{(\d+)\}\tcommit(?: \((initial|amend)\))?: (.*)$/.exec(line);
+        if (!match) continue;
+        const [, sha, seconds, kind, subject] = match;
+        if (!bySubject.has(subject)) bySubject.set(subject, []);
+        bySubject.get(subject).push({ sha, seconds: Number(seconds), amend: kind === "amend" });
+      }
+      worktreeReflogs.set(root, bySubject);
+    }
+    const [, prefix, subject] = header;
+    const matches = (worktreeReflogs.get(root).get(subject) ?? []).filter(entry =>
+      (!entry.amend || includeAmends) && entry.sha.startsWith(prefix) && entry.seconds >= Math.floor(start / 1000) && entry.seconds <= Math.floor(end / 1000));
+    return matches.length === 1 ? matches[0].sha : null;
+  };
+  const summaries = output => [...output.matchAll(
+    /^\[[^\]\r\n]+\s(?:\(root-commit\)\s)?([a-f0-9]{7,40})\]\s([^\r\n]+)/gm,
+  )];
 
   for (const m of messages)
     for (const tool of blocks(m)) {
@@ -289,55 +311,99 @@ export function collectGitEvidence({
       )
         continue;
       const input = tool.input ?? {};
-      const activity = shellActivity(tool.input ?? {}, cwd);
+      const activity = analyzeShell(input, cwd);
       const terminal = completions.get(tool.id);
       const run = terminal?.block.run;
       const successful = terminal && completed(terminal.block);
       const exitCode = run?.result?.exitCode;
       const failed = ["completed", "error"].includes(run?.status) && Number.isInteger(exitCode) && exitCode > 0;
       if (successful) for (const dir of activity.dirs) addRepository(repositoryFor(dir), tool, m);
-      let commands = successful ? commitCommands(input, cwd) : null;
+      let commands = successful ? activity.candidates("execution") : null;
+      if (!commands?.length && !activity.producer) continue;
+      if (!successful && !failed) {
+        diagnose(tool, "producer_not_completed");
+        continue;
+      }
+      const headers = summaries(terminal.output);
+      const fingerprintFor = (...extra) => createHash("sha256")
+        .update(JSON.stringify([tool.input, terminal.output, terminal.block.run, ...extra])).digest("hex");
+      const callMs = m.timestamp_ms, resultMs = terminal?.message.timestamp_ms;
+      const timed = Number.isFinite(callMs) && Number.isFinite(resultMs) && callMs > 0 && callMs <= resultMs;
+      let inspectionSha, inspectionFingerprint;
+      if (!commands?.length && successful && timed) {
+        const candidate = activity.candidates("inspection");
+        if (candidate?.length && headers.length === 1) {
+          inspectionFingerprint = fingerprintFor(candidate[0].dir, callMs, resultMs);
+          const cached = cache.commits[`inspection:${tool.id}`];
+          if (cached?.fingerprint === inspectionFingerprint && cached.record) {
+            inspectionSha = cached.record.commit_sha;
+          } else {
+            const root = repositoryFor(candidate[0].dir)?.git_root ?? candidate[0].dir;
+            inspectionSha = observedCommit(root, headers[0], callMs, resultMs);
+          }
+          if (inspectionSha) commands = candidate;
+        }
+      }
       let reference = false, singleSummary = false;
       if (!commands?.length) {
-        if (!activity.producer) continue;
-        diagnose(tool, successful ? "unsupported_producer" : failed ? "producer_not_successful" : "producer_not_completed");
-        if (!successful && !failed) continue;
-        commands = commitCommands(input, cwd, { reference: true });
+        diagnose(tool, successful ? "unsupported_producer" : "producer_not_successful");
+        commands = activity.candidates("reference");
         reference = true;
         singleSummary = Boolean(commands?.length);
       }
-      if (!commands?.length) {
-        if (!successful || !activity.referenceEligible) continue;
+      let observed;
+      if (!commands?.length && successful && activity.referenceEligible) {
         const targets = new Map();
         for (const dir of activity.targetDirs) {
           const context = repositoryFor(dir);
-          if (!context) { targets.set(dir, null); continue; }
-          targets.set(context.git_root, context);
+          targets.set(context?.git_root ?? dir, context);
         }
-        if (targets.size !== 1 || ![...targets.values()][0]?.git_remote_url) continue;
-        commands = [{ dir: [...targets.values()][0].git_root, amend: false }];
+        const [target] = targets.values();
+        if (targets.size === 1 && target?.git_remote_url) commands = [{ dir: target.git_root, amend: false }];
       }
-      const fingerprint = createHash("sha256")
-        .update(
-          JSON.stringify([tool.input, terminal.output, terminal.block.run]),
-        )
-        .digest("hex");
-      const headers = [...terminal.output.matchAll(
-        /^\[[^\]\r\n]+\s(?:\(root-commit\)\s)?([a-f0-9]{7,40})\]\s[^\r\n]+/gm,
-      )];
+      if (!commands?.length && activity.observedDirs?.length) {
+        if (headers.length * activity.observedDirs.length > 500 || references.length >= 500) {
+          diagnose(tool, "commit_references_truncated");
+          continue;
+        }
+        if (!headers.length) continue;
+        const roots = [...new Set(activity.observedDirs.map(dir => repositoryFor(dir)?.git_root).filter(Boolean))];
+        observed = headers.map(header => {
+          const recent = timed ? roots.map(dir => ({ dir, sha: observedCommit(dir, header, callMs, resultMs, true) })).filter(match => match.sha) : [];
+          if (recent.length) return recent.length === 1 ? recent[0] : null;
+          const matches = roots.flatMap(dir => {
+              const [, prefix, subject] = header;
+              const object = git(dir, ["show", "--no-patch", "--format=%H%n%s%n%(trailers:key=Jieli-Thread,valueonly)", `${prefix}^{commit}`]);
+              const [full, title, ...links] = (object ?? "").split("\n");
+              const thread = sessionId.startsWith("T-") ? sessionId : `T-${sessionId}`;
+              if (full.startsWith(prefix) && title === subject && links.some(link => {
+                try { const url = new URL(link); return ["https:", "http:"].includes(url.protocol) && url.pathname === `/threads/${thread}`; }
+                catch { return false; }
+              })) return [{ dir, sha: full }];
+              return [];
+          });
+          const repos = new Set(matches.map(match => repositoryFor(match.dir)?.git_remote_url));
+          return repos.size === 1 ? matches[0] : null;
+        });
+        if (observed.some(Boolean)) commands = observed;
+        else observed = null;
+      }
+      if (!commands?.length) continue;
+      const fingerprint = inspectionSha ? inspectionFingerprint : observed ? fingerprintFor(observed, callMs, resultMs) : fingerprintFor();
       const prefixes = headers.map(h => h[1]).sort();
       if (!headers.length || ((!reference || singleSummary) && headers.length !== commands.length) || prefixes.some((prefix, i) => i > 0 && prefix.startsWith(prefixes[i - 1]))) {
         diagnose(tool, "ambiguous_commit_summary");
         continue;
       }
-      if (reference) commands = headers.map(() => commands[0]);
+      if (reference && !observed) commands = headers.map(() => commands[0]);
       for (const [index, call] of commands.entries()) {
+        if (!call) continue;
         if (reference && references.length >= 500) {
           diagnose(tool, "commit_references_truncated");
           break;
         }
         // Keep the original key for single-command evidence already cached.
-        const cacheKey = (reference ? "reference:" : "") + (index === 0 ? tool.id : `${tool.id}:${index}`);
+        const cacheKey = (reference ? "reference:" : inspectionSha ? "inspection:" : "") + (index === 0 ? tool.id : `${tool.id}:${index}`);
         const captured = cache.commits[cacheKey];
         let record;
         if (captured?.fingerprint === fingerprint && captured.record)
@@ -358,7 +424,7 @@ export function collectGitEvidence({
             "--verify",
             `${headers[index][1]}^{commit}`,
           ]);
-          if (!sha || !/^[a-f0-9]{40}$/.test(sha)) {
+          if (!sha || !/^[a-f0-9]{40}$/.test(sha) || (inspectionSha && sha !== inspectionSha) || (call.sha && sha !== call.sha)) {
             diagnose(tool, "object_lookup_failed");
             continue;
           }
@@ -381,7 +447,7 @@ export function collectGitEvidence({
             continue;
           }
           const [parents, seconds, ...subject] = info.split("\n");
-          if (reference && headers[index][0].slice(headers[index][0].indexOf("] ") + 2) !== subject.join("\n")) {
+          if ((reference || inspectionSha) && headers[index][2] !== subject.join("\n")) {
             diagnose(tool, "summary_subject_mismatch");
             continue;
           }
