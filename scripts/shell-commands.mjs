@@ -97,17 +97,15 @@ export function injectTrailer(source, trailer) {
     // more for the whole script; never rewrite dynamic commands inside loops.
     if (node.type === "For") return loopsAllowed ??= Boolean(commitCommands(ast, ".")?.length);
     if (node.type !== "Command") return false;
-    if (literal(node.name) !== "git") return true;
-    if (node.prefix.length) return false;
+    if (literal(node.name) !== "git" || node.prefix.length) return true;
     const words = node.suffix.filter(part => part.type === "Word");
     const args = words.map(word => literal(word));
-    if (args.some(arg => arg === null)) return false;
+    // A command we can't safely edit needn't cancel edits to other commands.
+    if (args.includes(null)) return true;
     const invocation = gitInvocation(args, ".");
-    if (!invocation) return false;
-    if (invocation.action !== "commit") return true;
+    if (invocation?.action !== "commit") return true;
     const options = commitOptions(invocation.options, { trailerOnly: true });
-    if (!options) return false;
-    if (options.hasTrailer) return true;
+    if (!options || options.hasTrailer) return true;
     const separator = options.pathspec >= 0 ? words[invocation.index + 1 + options.pathspec] : null;
     // Inserting after the last argument also handles interleaved redirections;
     // no option is ever inserted between -m/-F and its value.

@@ -8,6 +8,38 @@ import * as codex from "../scripts/jieli_node.mjs";
 import * as claude from "../../claude-code/scripts/jieli_node.mjs";
 import { withEnv } from "../../test_helpers/runtime.mjs";
 
+test("codex: a heredoc commit gets a trailer before a dynamic cherry-pick", async (t) => {
+  const temp = mkdtempSync(join(tmpdir(), "jieli-dynamic-followup-"));
+  t.after(() => rmSync(temp, { recursive: true, force: true }));
+  const git = (...args) => {
+    const r = spawnSync("git", args, { cwd: temp, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.test");
+  git("commit", "--allow-empty", "-m", "base");
+  git("worktree", "add", "-b", "followup", "other worktree");
+  writeFileSync(join(temp, "change.txt"), "change\n");
+  git("add", "change.txt");
+  mkdirSync(join(temp, ".jieli"));
+  writeFileSync(join(temp, ".jieli", "codex-sessions.json"), JSON.stringify({ input: { provider_thread_id: "T-input", base_url: "https://jieli.example.test" } }));
+
+  const command = "set -e\ngit commit -F - <<'MSG'\nfeat: input\nMSG\nfix_commit=$(git rev-parse HEAD)\nmaster_path='other worktree'\ngit -C \"$master_path\" cherry-pick -x \"$fix_commit\"";
+  const thread = "https://jieli.example.test/threads/T-input";
+  await withEnv({ HOME: temp }, async () => {
+    const hook = (cmd) => codex.buildHookResponse({ session_id: "input", tool_name: "exec_command", tool_input: { cmd, workdir: temp } });
+    const rewritten = hook(command).hookSpecificOutput?.updatedInput.command;
+    assert.equal(rewritten, command.replace("-F - <<", `-F - --trailer "Jieli-Thread: ${thread}" <<`));
+    assert.deepEqual(hook(rewritten), {});
+    const r = spawnSync("sh", ["-c", rewritten], { cwd: temp, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(git("show", "-s", "--format=%(trailers:key=Jieli-Thread,valueonly)"), thread);
+    assert.ok(git("-C", "other worktree", "show", "-s", "--format=%B").includes(`(cherry picked from commit ${git("rev-parse", "HEAD")})`));
+  });
+});
+
 for (const [provider, runtime] of [["codex", codex], ["claude", claude]]) {
   for (const input of ['stdin', 'python', 'quiet']) {
     test(`${provider}: ${input} message survives hook, Git and provenance upload payload`, async (t) => {
