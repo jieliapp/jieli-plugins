@@ -1,4 +1,4 @@
-// Source for the standalone plugin copies; scripts/build-history.mjs distributes it.
+// Source for the standalone plugin copies.
 import { analyzeShell } from "./shell_commands.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -257,7 +257,7 @@ export function collectGitEvidence({
     switch (name(tool)) {
       case "Edit": case "edit_file": case "Write": case "write_file":
       case "create_file": case "MultiEdit":
-        paths = [input.file_path ?? input.path];
+        paths = [input.file_path ?? input.path ?? input.Path];
         break;
       case "apply_patch":
         paths = [...String(input.patch_text ?? "").matchAll(/^\*\*\* (?:(?:Add|Update|Delete) File: |Move to: )(.+)$/gm)].map((m) => m[1]);
@@ -307,11 +307,11 @@ export function collectGitEvidence({
     for (const tool of blocks(m)) {
       if (
         tool.type !== "tool_use" ||
-        !["Bash", "shell_command", "exec_command"].includes(name(tool))
+        !["Bash", "shell_command", "exec_command", "run_command"].includes(name(tool))
       )
         continue;
       const input = tool.input ?? {};
-      const activity = analyzeShell(input, cwd);
+      const activity = analyzeShell(name(tool) === "run_command" ? { ...input, cmd: input.CommandLine } : input, cwd);
       const terminal = completions.get(tool.id);
       const run = terminal?.block.run;
       const successful = terminal && completed(terminal.block);

@@ -4,6 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "n
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { deflateRawSync } from "node:zlib";
+import { buildPluginRuntime } from "./build-plugin-runtime.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const pluginDir = join(repoRoot, "plugins", "antigravity");
@@ -118,6 +119,7 @@ function buildDeterministicZip(files) {
   return Buffer.concat([...localParts, centralBuf, eocd]);
 }
 
+await buildPluginRuntime("antigravity");
 const manifest = JSON.parse(readFileSync(join(pluginDir, "plugin.json"), "utf8"));
 const files = collectFiles(pluginDir);
 const zipBytes = buildDeterministicZip(files);

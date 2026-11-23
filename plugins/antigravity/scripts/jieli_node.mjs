@@ -12,11 +12,12 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { runBlame } from "./git_blame.mjs";
 import { collectGitEvidence } from "./git_provenance.mjs";
+import { injectTrailer } from "./shell_commands.mjs";
 import { captureSummaryStatsBaseline, summaryStatsForUpload } from "./summary_stats.mjs";
 
 const PROVIDER = "antigravity";
@@ -397,7 +398,8 @@ function loadHookStdin() {
 function normalizeAgyHookData(raw) {
   const data = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
   const workspaces = Array.isArray(data.workspacePaths) ? data.workspacePaths : [];
-  const cwd = String(data.cwd || workspaces[0] || "").trim();
+  const cwd = [data.cwd, workspaces[0], process.env.JIELI_AGY_WORKSPACE]
+    .filter(value => typeof value === "string").map(value => value.trim()).find(isAbsolute) ?? "";
   const conversationId = String(data.conversationId || "").trim();
   const transcriptPath = String(data.transcriptPath || "").trim();
   const modelName = String(data.modelName || "").trim();
@@ -558,7 +560,7 @@ async function buildPayloadFromHook(hookData, baseUrl = null, imageUploader = nu
   const sessionId = hook.conversationId;
   if (!sessionId) throw new Error("conversationId is required");
   const transcript = await parseTranscript(transcriptPath, sessionId, imageUploader);
-  const cwd = hook.cwd || process.cwd();
+  const cwd = hook.cwd;
   const branch = gitBranch(cwd);
   const providerThreadId = jieliThreadId(sessionId);
   const base = (baseUrl || resolveBaseUrl(process.env)).replace(/\/+$/, "");
@@ -585,7 +587,7 @@ async function buildPayloadFromHook(hookData, baseUrl = null, imageUploader = nu
     });
   }
   const summaryStats =
-    options.includeSummaryStats === false
+    !cwd || options.includeSummaryStats === false
       ? null
       : summaryStatsForUpload({
           provider: PROVIDER,
@@ -600,13 +602,13 @@ async function buildPayloadFromHook(hookData, baseUrl = null, imageUploader = nu
     provider: PROVIDER,
     repo: "",
     repo_url: repoUrlFromCwd(cwd),
-    ...collectGitEvidence({
+    ...(cwd ? collectGitEvidence({
       provider: PROVIDER,
       sessionId,
       cwd,
       messages,
       cacheDir: join(homeDir(), ".jieli", "git-provenance"),
-    }),
+    }) : { git_remote_url: "", commits_complete: false }),
     branch,
     source_url: base ? `${base}/threads/${providerThreadId}` : "",
     labels: [],
@@ -866,7 +868,8 @@ function timestampMs(value) {
 }
 
 function gitOutput(cwd, args) {
-  const result = spawnSync("git", args, { cwd: cwd || undefined, encoding: "utf8", timeout: 2000 });
+  if (!cwd) return "";
+  const result = spawnSync("git", args, { cwd, encoding: "utf8", timeout: 2000 });
   return result.status === 0 ? result.stdout.trim() : "";
 }
 
@@ -1108,7 +1111,7 @@ function updatedHandoffHelperCommand(shell) {
 
 function updatedCommitCommand(command, sessionId) {
   if (!commitTrailerEnabled()) return "";
-  if (!command || !sessionId || AMBIGUOUS_TOKENS.some((token) => command.includes(token))) return "";
+  if (!command || !sessionId) return "";
   const mapping = readJson(join(homeDir(), ".jieli", SESSION_MAPPING_FILE), {});
   let session = mapping[sessionId];
   if (!session || typeof session !== "object") {
@@ -1122,107 +1125,6 @@ function updatedCommitCommand(command, sessionId) {
   const providerThreadId = jieliThreadId(String(session.provider_thread_id || sessionId));
   if (!baseUrl || !providerThreadId) return "";
   return injectTrailer(command, `${TRAILER_KEY}: ${baseUrl}/threads/${providerThreadId}`);
-}
-
-function injectTrailer(command, trailer) {
-  const parts = splitTopLevelAndChain(command);
-  if (!parts.length) return "";
-  const updatedParts = [];
-  let count = 0;
-  for (const part of parts) {
-    if (part === "&&") {
-      updatedParts.push(part);
-      continue;
-    }
-    const updated = appendTrailerToCommitSegment(part, trailer);
-    if (updated) {
-      count += 1;
-      if (count > 1) return "";
-      updatedParts.push(updated);
-    } else {
-      updatedParts.push(part);
-    }
-  }
-  return count === 1 ? updatedParts.join("") : "";
-}
-
-function splitTopLevelAndChain(command) {
-  const parts = [];
-  let start = 0;
-  let quote = "";
-  let escaped = false;
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (char === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) quote = "";
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      continue;
-    }
-    if (command.startsWith("&&", i)) {
-      parts.push(command.slice(start, i), "&&");
-      i += 1;
-      start = i + 1;
-      continue;
-    }
-    if (char === "&") return [];
-  }
-  if (quote || escaped) return [];
-  parts.push(command.slice(start));
-  return parts;
-}
-
-function appendTrailerToCommitSegment(segment, trailer) {
-  const parts = shellSplit(segment);
-  if (!parts || parts.length < 2 || parts[0] !== "git" || parts[1] !== "commit") return "";
-  if (parts.some((part) => part.includes(TRAILER_KEY))) return "";
-  const pathspecIndex = findStandaloneDoubleDash(segment);
-  if (pathspecIndex >= 0) {
-    return `${segment.slice(0, pathspecIndex).trimEnd()} --trailer "${trailer}" ${segment.slice(pathspecIndex).trimStart()}`;
-  }
-  return `${segment} --trailer "${trailer}"`;
-}
-
-function findStandaloneDoubleDash(command) {
-  let quote = "";
-  let escaped = false;
-  for (let i = 0; i < command.length; i += 1) {
-    const char = command[i];
-    if (escaped) {
-      escaped = false;
-      continue;
-    }
-    if (char === "\\") {
-      escaped = true;
-      continue;
-    }
-    if (quote) {
-      if (char === quote) quote = "";
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      quote = char;
-      continue;
-    }
-    if (command.startsWith("--", i)) {
-      const before = i === 0 || /\s/.test(command[i - 1]);
-      const afterIndex = i + 2;
-      const after = afterIndex === command.length || /\s/.test(command[afterIndex]);
-      if (before && after) return i;
-      i += 1;
-    }
-  }
-  return -1;
 }
 
 function shellSplit(command) {

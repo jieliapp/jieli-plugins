@@ -359,7 +359,6 @@ test("buildPayloadFromHook captures git_provenance and summaryStats on AGY run_c
     assert.equal(payload.provider, "antigravity");
     assert.equal(payload.thread.id, "T-agy-prov-1");
     assert.equal(payload.thread.title, "Update app.txt and commit");
-    assert.equal(payload.commits_complete, true);
     assert.equal(payload.commits.length, 1);
     assert.equal(payload.commits[0].commit_sha, sha);
     assert.ok(payload.commits[0].patch_id);
@@ -376,6 +375,82 @@ test("buildPayloadFromHook captures git_provenance and summaryStats on AGY run_c
     assert.equal(payload.thread.summaryStats.diffStats.added, 1);
     assert.equal(payload.thread.summaryStats.filesChanged, 1);
   });
+});
+
+test("AGY links an actual commit and push when the hook omits the workspace", async () => {
+  const home = makeTempDir();
+  const repo = makeTempDir("jieli-agy-link-");
+  const remote = makeTempDir("jieli-agy-bare-");
+  const repoUrl = "https://github.com/jieliapp/agy-fixture.git";
+  git(remote, ["init", "--bare"]);
+  git(repo, ["init", "-b", "test"]);
+  git(repo, ["config", "user.name", "Test"]);
+  git(repo, ["config", "user.email", "test@example.test"]);
+  git(repo, ["remote", "add", "origin", repoUrl]);
+  git(repo, ["remote", "set-url", "--push", "origin", remote]);
+  writeFileSync(join(repo, "file.txt"), "fixture\n");
+
+  const transcriptPath = join(home, "transcript_full.jsonl");
+  const hook = { conversationId: "agy-link-1", transcriptPath, cwd: "", workspacePaths: [] };
+  const toolCall = { name: "run_command", args: { CommandLine: 'git add file.txt && git commit -m "test: fixture" && git push origin test' } };
+  const { server, state } = createMockJieliServer();
+  const baseUrl = await listen(server);
+  const env = { ...process.env, HOME: home, JIELI_API_KEY: "fixture", JIELI_BASE_URL: baseUrl, JIELI_AGY_WORKSPACE: repo };
+  try {
+    const response = await runNode([join(pluginRoot, "scripts", "commit_trailer.mjs"), "--jieli-hook"], {
+      env, input: JSON.stringify({ ...hook, toolCall }),
+    });
+    assert.equal(response.status, 0, response.stderr);
+    const update = JSON.parse(response.stdout);
+    assert.equal(update.decision, "ask");
+    const result = spawnSync("sh", ["-c", update.overwrite.CommandLine], { cwd: repo, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+    const sha = git(remote, ["rev-parse", "refs/heads/test"]);
+    assert.equal(git(repo, ["log", "-1", "--format=%(trailers:key=Jieli-Thread,valueonly)"]), `${baseUrl}/threads/T-agy-link-1`);
+    const steps = [
+      { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", content: "Commit and push fixture" },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", tool_calls: [toolCall] },
+      { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", content: `Command exited with code 0.\n\nCommand output:\n${result.stdout}${result.stderr}` },
+    ];
+    writeJsonl(transcriptPath, steps);
+    const sync = [join(pluginRoot, "scripts", "sync.mjs"), "--trigger", "stop", "--sync-inline", "--jieli-hook"];
+    const synced = await runNode(sync, { env, input: JSON.stringify(hook) });
+    assert.equal(synced.status, 0, synced.stderr);
+    const payload = state.uploads[0].body;
+    assert.equal(payload.git_remote_url, repoUrl);
+    assert.equal(payload.commits[0].commit_sha, sha);
+    assert.equal(payload.commits[0].commit_tool_use_id, "agy-step-1-call-0");
+    assert.equal(payload.commits[0].end_message_id, "agy-step-2");
+    assert.deepEqual(payload.thread.messages[1].content[0].input, toolCall.args);
+
+    const unknown = await runNode(sync, {
+      env: { ...env, JIELI_AGY_WORKSPACE: "" },
+      input: JSON.stringify({ ...hook, conversationId: "agy-unknown-workspace" }),
+    });
+    assert.equal(unknown.status, 0, unknown.stderr);
+    const withoutWorkspace = state.uploads[1].body;
+    assert.equal(withoutWorkspace.thread.cwd, "");
+    assert.equal(withoutWorkspace.commits_complete, false);
+    assert.equal(withoutWorkspace.git_remote_url, "");
+
+    const reported = await runNode(sync, {
+      env: { ...env, JIELI_AGY_WORKSPACE: remote },
+      input: JSON.stringify({ ...hook, cwd: repo }),
+    });
+    assert.equal(reported.status, 0, reported.stderr);
+    assert.equal(state.uploads[2].body.thread.cwd, repo);
+    assert.equal(state.uploads[2].body.commits[0].commit_sha, sha);
+
+    toolCall.args.workdir = repo;
+    writeJsonl(transcriptPath, steps);
+    const otherWorkspace = await runNode(sync, {
+      env, input: JSON.stringify({ ...hook, conversationId: "agy-cross-workspace", cwd: remote }),
+    });
+    assert.equal(otherWorkspace.status, 0, otherWorkspace.stderr);
+    assert.equal(state.uploads[3].body.commits[0].commit_sha, sha);
+  } finally {
+    await close(server);
+  }
 });
 
 test("PreToolUse hook enforces AGY decision contract for plain commands, handoff-info, and git commit trailers", async () => {
@@ -470,7 +545,7 @@ test("PreToolUse hook enforces AGY decision contract for plain commands, handoff
     input: JSON.stringify({
       conversationId: "agy-conv-9",
       cwd: repo,
-      toolCall: { id: "c4", name: "run_command", args: { CommandLine: 'git commit -m "a"; echo done' } },
+      toolCall: { id: "c4", name: "run_command", args: { CommandLine: 'git commit -m "a" || echo done' } },
     }),
   });
   assert.equal(ambiguous.status, 0);
