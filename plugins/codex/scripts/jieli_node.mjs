@@ -1354,6 +1354,9 @@ async function codexThreadTitle(sessionId) {
       }
     });
     send({ id: 1, method: "initialize", params: { clientInfo: { name: "jieli_sync", version: "1" } } });
+  }).catch((error) => {
+    logHookError(`using transcript title for session ${sessionId}: ${formatError(error)}`);
+    return "";
   });
 }
 

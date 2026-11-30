@@ -9,7 +9,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
 import * as zlib from "node:zlib";
@@ -178,7 +178,7 @@ test("Codex title metadata follows configured storage without sqlite3 or tag exc
   assert.equal(locator.status, 0, "Install @openai/codex to run the title integration test");
   const cliDir = dirname(locator.stdout.trim().split(/\r?\n/)[0]);
   const path = [cliDir, dirname(process.execPath)].join(process.platform === "win32" ? ";" : ":");
-  await withEnv({ CODEX_HOME: codexHome, CODEX_SQLITE_HOME: undefined, PATH: path }, async () => {
+  await withEnv({ HOME: tmp, USERPROFILE: tmp, CODEX_HOME: codexHome, CODEX_SQLITE_HOME: undefined, PATH: path }, async () => {
     assert.notEqual(spawnSync("sqlite3", ["--version"]).status, 0, "integration PATH must not provide sqlite3");
     const build = () => runtime.buildPayloadFromHook({ session_id: id, transcript_path: transcript }, "https://jieli.example.test", null, null, { includeSummaryStats: false });
     const renamed = await build();
@@ -205,11 +205,44 @@ test("Codex title metadata follows configured storage without sqlite3 or tag exc
       assert.equal((await build()).thread.title, internal.slice(0, 80), "empty metadata must retain the transcript title without tag exceptions");
     } finally { db.close(); }
     await withEnv({ PATH: join(tmp, "missing-executables") }, async () => {
-      await assert.rejects(build(), /Codex title metadata/);
+      assert.equal((await build()).thread.title, internal.slice(0, 80));
     });
     writeJsonl(transcript, [{ type: "session_meta", payload: { id: "00000000-0000-4000-8000-000000000002" } }]);
-    await assert.rejects(build(), /Codex title metadata/);
+    assert.equal((await build()).thread.title, "Codex session");
   });
+});
+
+test("Codex title metadata timeout still uploads the transcript and records the session mapping", async () => {
+  const home = makeTempDir();
+  const id = "00000000-0000-4000-8000-000000000003";
+  const transcript = join(home, "rollout.jsonl");
+  writeJsonl(transcript, [
+    { type: "session_meta", payload: { id, cwd: home } },
+    { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "Fix sync\nMore details" }] } },
+  ]);
+  if (process.platform === "win32") {
+    writeFileSync(join(home, "codex.cmd"), `@"${process.execPath}" -e "process.stdin.resume()"\r\n`);
+  } else {
+    writeFileSync(join(home, "codex"), '#!/bin/sh\nexec node -e "process.stdin.resume()"\n', { mode: 0o755 });
+  }
+  const { server, state } = createMockJieliServer();
+  const baseUrl = await listen(server);
+  try {
+    const sync = await runNode([join(pluginRoot, "scripts", "sync.mjs"), "--trigger", "sessionstart", "--jieli-hook"], {
+      input: JSON.stringify({ session_id: id, transcript_path: transcript, cwd: home }),
+      env: { ...process.env, HOME: home, USERPROFILE: home, CODEX_HOME: home, PATH: `${home}${delimiter}${process.env.PATH}`, JIELI_BASE_URL: baseUrl, JIELI_API_KEY: "test" },
+    });
+    assert.equal(sync.status, 0, sync.stderr);
+    assert.equal(state.uploads.length, 1);
+    assert.equal(state.uploads[0].body.thread.title, "Fix sync");
+    const mapping = JSON.parse(readFileSync(join(home, ".jieli", "codex-sessions.json"), "utf8"));
+    assert.equal(mapping[id].provider_thread_id, `T-${id}`);
+    const log = readFileSync(join(home, ".jieli", "hooks.log"), "utf8");
+    assert.ok(log.includes(id));
+    assert.match(log, /app-server timed out/);
+  } finally {
+    await close(server);
+  }
 });
 
 test("Codex transcript session id wins over hook session id and can be found from CODEX_HOME", async () => {
