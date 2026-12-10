@@ -1243,13 +1243,15 @@ test("A1/A3/A4/A7 Claude project auto-memory syncs automatically, handles update
     const customDir = join(tmp, "shared-custom-mem");
     mkdirSync(customDir, { recursive: true });
     writeFileSync(join(customDir, "shared.md"), "Shared custom memory\n");
+    writeFileSync(join(customDir, "owned.md"), "---\nmetadata:\n  originSessionId: verified-origin\n---\nOwned custom memory\n");
+    writeFileSync(join(home, ".jieli", "claude-sessions.json"), JSON.stringify({ "verified-origin": { canonical_repo_key: "github.com/example/widget" } }));
     const envCustom = { ...baseEnv, CLAUDE_AUTO_MEMORY_DIR: customDir };
     const beforeCustom = state.memoryUploads.length;
     await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
       env: envCustom,
       input: JSON.stringify({ session_id: "c1", cwd: repoDir }),
     });
-    assert.equal(state.memoryUploads.length, beforeCustom + 1);
+    assert.deepEqual(state.memoryUploads.slice(beforeCustom).map(item => item.body.relative_path), ["owned.md"]);
     // Second distinct repo pointing at same custom autoMemoryDirectory -> ambiguous -> skipped!
     await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
       env: envCustom,
@@ -1302,6 +1304,7 @@ test("A6 Claude jieli_helper unified find and read work across threads and memor
     },
     unifiedReadHandler: (url) => {
       const id = url.searchParams.get("id");
+      if (id === "T-spa") return { status: 200, contentType: "text/html", body: "<html>SPA</html>" };
       if (id === "T-ambiguous") {
         return {
           status: 409,
@@ -1332,6 +1335,10 @@ test("A6 Claude jieli_helper unified find and read work across threads and memor
     const ambRes = await runNode([helperScript, "read", "T-ambiguous"], { env });
     assert.equal(ambRes.status, 1);
     assert.match(ambRes.stderr, /ambiguous id/i);
+    const spa = await runNode([helperScript, "read", "T-spa"], { env });
+    assert.equal(spa.status, 1);
+    assert.match(spa.stderr, /text\/html/);
+    assert.doesNotMatch(spa.stdout, /<html>/);
   } finally {
     await close(server);
   }

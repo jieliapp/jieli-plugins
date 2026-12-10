@@ -3,7 +3,10 @@ import { runBlame } from './git_blame.mjs';
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   mkdirSync,
   openSync,
   readdirSync,
@@ -30,6 +33,7 @@ import {
   parseCodexRolloutSummary,
   resolveGitRepoIdentity,
   syncMemoryCandidates,
+  writeJsonAtomicSafe,
 } from "./memory_common.mjs";
 import {
   fetchUnifiedFind,
@@ -494,7 +498,7 @@ async function syncMain(args) {
   return 0;
 }
 
-function lookupCodexSessionRepo(threadId, sessionMapping) {
+function lookupCodexSessionRepo(threadId, sessionMapping, resolveRepo) {
   const cleanId = codexSessionId(threadId);
   if (!cleanId) return null;
   const entry = sessionMapping[cleanId] || sessionMapping[threadId];
@@ -503,7 +507,7 @@ function lookupCodexSessionRepo(threadId, sessionMapping) {
   const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
   if (canonicalKey || repo) return { canonicalKey, repo };
   if (typeof entry.cwd === "string" && entry.cwd.trim()) {
-    const resolved = resolveGitRepoIdentity(entry.cwd.trim());
+    const resolved = resolveRepo(entry.cwd.trim());
     if (resolved.status === "ok") return { canonicalKey: resolved.canonicalKey, repo: resolved.repo };
   }
   return null;
@@ -550,21 +554,53 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
     log: logHookError,
     uploadFn: options.uploadFn,
     collectCandidates: () => {
-      const { files, skipped } = collectRegularMarkdownFiles(realSummariesDir, { recursive: false });
+      const { files, skipped } = collectRegularMarkdownFiles(realSummariesDir, { recursive: false, metadataOnly: true });
       for (const item of skipped) {
         logHookError(`memory skip ${PROVIDER} ${item.relativePath}: ${item.reason}`);
       }
       const sessionMapping = readJson(join(home, ".jieli", SESSION_MAPPING_FILE), {});
       const candidates = [];
+      const repos = new Map([[cwd, currentRepo]]);
+      const resolveRepo = (path) => {
+        if (!repos.has(path)) repos.set(path, resolveGitRepoIdentity(path));
+        return repos.get(path);
+      };
+      const cachePath = join(home, ".jieli", "memory-manifests", `codex-headers-v1-${sourceId}.json`);
+      const previous = readJson(cachePath, {});
+      const headers = Object.create(null);
+      let changed = false;
 
       for (const file of files) {
-        const parsed = parseCodexRolloutSummary(file.content);
-        if (!parsed.sanitizedBody) {
-          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: empty_summary_body`);
-          continue;
+        let parsed = previous[file.relativePath];
+        let body;
+        const readSummary = () => {
+          let fd;
+          try {
+            fd = openSync(file.fullPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+            const matches = () => {
+              const stat = fstatSync(fd);
+              return stat.isFile() && file.signature === `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+            };
+            if (!matches()) return null;
+            const content = readFileSync(fd, "utf8");
+            return matches() ? parseCodexRolloutSummary(content) : null;
+          } catch {
+            return null;
+          } finally {
+            if (fd !== undefined) closeSync(fd);
+          }
+        };
+        if (parsed?.signature !== file.signature) {
+          const summary = readSummary();
+          if (!summary) continue;
+          body = summary.sanitizedBody;
+          parsed = { signature: file.signature, cwd: summary.cwd, threadId: summary.threadId, updatedAt: summary.updatedAt, title: summary.title, empty: !body };
+          changed = true;
         }
-        const threadRepo = parsed.threadId ? lookupCodexSessionRepo(parsed.threadId, sessionMapping) : null;
-        const cwdRepoInfo = parsed.cwd ? resolveGitRepoIdentity(parsed.cwd) : { status: "missing" };
+        headers[file.relativePath] = parsed;
+        if (parsed.empty) continue;
+        const threadRepo = parsed.threadId ? lookupCodexSessionRepo(parsed.threadId, sessionMapping, resolveRepo) : null;
+        const cwdRepoInfo = parsed.cwd ? resolveRepo(parsed.cwd) : { status: "missing" };
         if (cwdRepoInfo.status === "ambiguous") {
           logHookError(`memory skip ${PROVIDER} ${file.relativePath}: cwd_repo_ambiguous`);
           continue;
@@ -594,11 +630,13 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
           memoryType: "session_summary",
           title: parsed.title || "",
           summary: "",
-          content: parsed.sanitizedBody,
+          signature: file.signature,
+          readContent: () => body ?? readSummary()?.sanitizedBody ?? "",
           originProviderThreadId: parsed.threadId ? jieliThreadId(parsed.threadId) : "",
           sourceUpdatedAtMs: timestampMs(parsed.updatedAt) || file.mtimeMs,
         });
       }
+      if (changed || Object.keys(previous).length !== Object.keys(headers).length) writeJsonAtomicSafe(cachePath, headers);
       return candidates;
     },
   });

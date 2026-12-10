@@ -4,7 +4,7 @@
     {
       "name": "jieli",
       "displayName": "Jieli Sync",
-      "version": "0.1.0",
+      "version": "0.1.1",
       "description": "Sync Antigravity sessions to Jieli threads, redact secrets, search and read prior threads, and attach Jieli-Thread trailers to commits.",
       "author": {
         "name": "Jieli",
@@ -14,7 +14,7 @@
       "repository": "https://github.com/jieliapp/jieli-plugins",
       "source": {
         "url": "https://jieli.app/jieli-antigravity.zip",
-        "sha256": "dc669221e1904ec2c1dc3efdd7a0b3142e845d05c0bab737ecdc6c9c64c72474"
+        "sha256": "407d6cdf13b0cf754fb1746e25c0a0e705465807da7f2709032ba9f1122dc65c"
       }
     }
   ]

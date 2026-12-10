@@ -21,17 +21,14 @@ import { captureSummaryStatsBaseline, summaryStatsForUpload } from "./summary_st
 import { collectGitEvidence } from "./git_provenance.mjs";
 import { injectTrailer } from "./shell_commands.mjs";
 import {
-  acquireMemorySourceLock,
   collectRegularMarkdownFiles,
   computeSourceId,
   encodeClaudeProjectPath,
   normalizeRepoFromUrl,
   parseMarkdownFrontmatter,
   readJsonSafe,
-  releaseMemorySourceLock,
   resolveGitRepoIdentity,
   syncMemoryCandidates,
-  writeJsonAtomicSafe,
 } from "./memory_common.mjs";
 import {
   fetchUnifiedFind,
@@ -483,8 +480,6 @@ async function syncMain(args) {
   return 0;
 }
 
-const CLAUDE_MEMORY_DIR_OWNERS_FILE = "claude-memory-dir-owners.json";
-
 function readClaudeAutoMemorySetting(settingsFile) {
   const settings = readJsonSafe(settingsFile, {});
   const raw = typeof settings.autoMemoryDirectory === "string" ? settings.autoMemoryDirectory.trim() : "";
@@ -525,20 +520,6 @@ async function resolveClaudeMemoryDirectory(hookData, repoInfo, home = homeDir()
       realDir = realpathSync(resolvedDir);
     } catch {
       return { status: "missing", reason: "custom_memory_dir_unreadable" };
-    }
-    const ownersLock = await acquireMemorySourceLock("claude-custom-dir-owners", home);
-    try {
-      const ownersPath = join(home, ".jieli", CLAUDE_MEMORY_DIR_OWNERS_FILE);
-      const owners = readJsonSafe(ownersPath, {});
-      const existingRepos = new Set(Array.isArray(owners[realDir]) ? owners[realDir] : []);
-      existingRepos.add(repoInfo.canonicalKey);
-      owners[realDir] = [...existingRepos].sort();
-      writeJsonAtomicSafe(ownersPath, owners);
-      if (existingRepos.size > 1) {
-        return { status: "ambiguous", reason: "shared_custom_memory_dir_ambiguous" };
-      }
-    } finally {
-      releaseMemorySourceLock(ownersLock);
     }
     return { status: "ok", dir: realDir, isCustom: true };
   }
@@ -592,6 +573,7 @@ function lookupClaudeOriginSessionRepo(originSessionId, memoryDir, home = homeDi
     const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
     if (canonicalKey || repo) return { canonicalKey, repo };
   }
+  if (!memoryDir) return null;
   const siblingTranscript = join(dirname(memoryDir), `${cleanId}.jsonl`);
   if (existsSync(siblingTranscript)) {
     try {
@@ -652,16 +634,18 @@ async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}
         const fm = parseMarkdownFrontmatter(file.content);
         const rawOriginSessionId = String(fm.metadata.originSessionId || fm.fields.originSessionId || "").trim();
         const originSessionId = isSafeSessionId(claudeSessionId(rawOriginSessionId)) ? rawOriginSessionId : "";
-        if (originSessionId) {
-          const originRepo = lookupClaudeOriginSessionRepo(originSessionId, memDirResult.dir, home);
-          if (originRepo) {
-            const conflict = originRepo.canonicalKey
-              ? originRepo.canonicalKey !== repoInfo.canonicalKey
-              : originRepo.repo.toLowerCase() !== repoInfo.repo.toLowerCase();
-            if (conflict) {
-              logHookError(`memory skip ${PROVIDER} ${file.relativePath}: origin_session_repo_conflict`);
-              continue;
-            }
+        const originRepo = originSessionId ? lookupClaudeOriginSessionRepo(originSessionId, memDirResult.isCustom ? null : memDirResult.dir, home) : null;
+        if (memDirResult.isCustom && (!originRepo?.canonicalKey || originRepo.canonicalKey !== repoInfo.canonicalKey)) {
+          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: custom_dir_origin_unverified`);
+          continue;
+        }
+        if (originRepo) {
+          const conflict = originRepo.canonicalKey
+            ? originRepo.canonicalKey !== repoInfo.canonicalKey
+            : originRepo.repo.toLowerCase() !== repoInfo.repo.toLowerCase();
+          if (conflict) {
+            logHookError(`memory skip ${PROVIDER} ${file.relativePath}: origin_session_repo_conflict`);
+            continue;
           }
         }
         const isIndex = file.relativePath === "MEMORY.md";

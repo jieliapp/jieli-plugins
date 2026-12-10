@@ -34,7 +34,7 @@ export function normalizeRepoFromUrl(rawUrl) {
     try {
       const parsed = new URL(value);
       if (!["http:", "https:", "ssh:", "git:"].includes(parsed.protocol)) return null;
-      host = parsed.hostname;
+      host = parsed.host;
       pathPart = parsed.pathname;
     } catch {
       return null;
@@ -237,6 +237,10 @@ export function collectRegularMarkdownFiles(rootDir, options = {}) {
       }
       if (lst.size > maxBytes) {
         skipped.push({ relativePath: relPath, reason: "file_too_large" });
+        continue;
+      }
+      if (options.metadataOnly) {
+        files.push({ fullPath, relativePath: relPath, mtimeMs: Math.floor(lst.mtimeMs), signature: `${lst.dev}:${lst.ino}:${lst.size}:${lst.mtimeMs}:${lst.ctimeMs}` });
         continue;
       }
       let content = "";
@@ -451,18 +455,21 @@ export async function syncMemoryCandidates({
   let errors = 0;
 
   try {
-    const resolvedCandidates = typeof collectCandidates === "function" ? await collectCandidates() : candidates;
-    if (!Array.isArray(resolvedCandidates) || resolvedCandidates.length === 0) {
-      return { uploaded: 0, skippedUnchanged: 0, errors: 0 };
-    }
     const scopeKey = manifestScopeKey(baseUrl, apiKey);
     const safeSource = String(sourceId || "default").replace(/[^A-Za-z0-9_-]/g, "");
     const manifestPath = join(home, ".jieli", "memory-manifests", `${scopeKey}-${provider}-${safeSource}.json`);
     const scope = readJsonSafe(manifestPath, {});
+    const resolvedCandidates = typeof collectCandidates === "function" ? await collectCandidates() : candidates;
     let dirty = false;
 
     for (const candidate of resolvedCandidates) {
-      const redactedContent = redactText(candidate.content);
+      const entryKey = `${candidate.repo.toLowerCase()}|${provider}|${sourceId}|${candidate.relativePath}`;
+      const existing = scope[entryKey];
+      if (candidate.signature && existing?.public_id && existing.signature === candidate.signature) {
+        skippedUnchanged += 1;
+        continue;
+      }
+      const redactedContent = redactText(candidate.readContent ? candidate.readContent() : candidate.content);
       if (!redactedContent.trim()) continue;
       const redactedTitle = candidate.title ? redactText(candidate.title) : "";
       const redactedSummary = candidate.summary ? redactText(candidate.summary) : "";
@@ -473,9 +480,8 @@ export async function syncMemoryCandidates({
       const syncHash = createHash("sha256")
         .update(JSON.stringify([contentHash, kind, redactedMemoryType, redactedTitle, redactedSummary, originId]))
         .digest("hex");
-      const entryKey = `${candidate.repo.toLowerCase()}|${provider}|${sourceId}|${candidate.relativePath}`;
-      const existing = scope[entryKey];
       if (existing && (existing.sync_hash || existing.content_hash) === syncHash && existing.public_id) {
+        if (candidate.signature) { existing.signature = candidate.signature; dirty = true; }
         skippedUnchanged += 1;
         continue;
       }
@@ -505,6 +511,7 @@ export async function syncMemoryCandidates({
           public_id: result.public_id,
           content_hash: result.content_hash || contentHash,
           sync_hash: syncHash,
+          signature: candidate.signature,
           repo: candidate.repo,
           provider,
           source_id: sourceId,

@@ -58,6 +58,9 @@ export async function fetchUnifiedRead(target, baseUrl, apiKey, opts = {}, fetch
   if (!response.ok) {
     throw new Error(await formatErrorResponse(response));
   }
+  const mediaType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  const expected = parsed.format === "json" ? "application/json" : "text/markdown";
+  if (mediaType !== expected) throw new Error(`Unexpected response type ${mediaType || "(missing)"} from /plugin/read; expected ${expected}. Check the Jieli server version and base URL.`);
   return response.text();
 }
 
