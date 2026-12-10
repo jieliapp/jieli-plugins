@@ -399,6 +399,9 @@ test("builds repo metadata from git remote without inferring repo from local fol
   mkdirSync(repo);
   spawnSync("git", ["init"], { cwd: repo, stdio: "ignore" });
   spawnSync("git", ["remote", "add", "origin", "git@home.pika12.com:guoyb/jieli.git"], { cwd: repo, stdio: "ignore" });
+  spawnSync("git", ["remote", "add", "github", "git@github.com:jieliapp/Jieli.git"], { cwd: repo, stdio: "ignore" });
+  spawnSync("git", ["config", "branch.plugin/sync.remote", "github"], { cwd: repo, stdio: "ignore" });
+  spawnSync("git", ["config", "branch.plugin/sync.merge", "refs/heads/main"], { cwd: repo, stdio: "ignore" });
   const transcript = join(tmp, "session.jsonl");
   writeJsonl(transcript, [
     { type: "user", uuid: "u-remote", sessionId: "cc-remote", cwd: repo, gitBranch: "plugin/sync", message: { role: "user", content: "sync this repo" } },
@@ -406,7 +409,7 @@ test("builds repo metadata from git remote without inferring repo from local fol
 
   const payload = await runtime.buildPayloadFromHook({ session_id: "cc-remote", transcript_path: transcript }, "https://jieli.example.test");
   assert.equal(payload.repo, "");
-  assert.equal(payload.repo_url, "git@home.pika12.com:guoyb/jieli.git");
+  assert.equal(payload.repo_url, "https://github.com/jieliapp/Jieli");
 
   const local = join(tmp, "github", "plugins");
   mkdirSync(local, { recursive: true });
@@ -1101,7 +1104,6 @@ test("A1/A3/A4/A7 Claude project auto-memory syncs automatically, handles update
   gitExec(repoDir, ["add", "."]);
   gitExec(repoDir, ["commit", "-m", "init"]);
   gitExec(repoDir, ["remote", "add", "origin", "https://github.com/example/widget.git"]);
-  gitExec(repoDir, ["remote", "add", "upstream", "https://github.com/upstream/widget.git"]);
   gitExec(repoDir, ["worktree", "add", "-b", "feature-wt", worktreeDir]);
 
   gitExec(otherRepoDir, ["init"]);
@@ -1244,7 +1246,7 @@ test("A1/A3/A4/A7 Claude project auto-memory syncs automatically, handles update
     mkdirSync(customDir, { recursive: true });
     writeFileSync(join(customDir, "shared.md"), "Shared custom memory\n");
     writeFileSync(join(customDir, "owned.md"), "---\nmetadata:\n  originSessionId: verified-origin\n---\nOwned custom memory\n");
-    writeFileSync(join(home, ".jieli", "claude-sessions.json"), JSON.stringify({ "verified-origin": { canonical_repo_key: "github.com/example/widget" } }));
+    writeFileSync(join(home, ".jieli", "claude-sessions.json"), JSON.stringify({ "verified-origin": { base_url: baseUrl, canonical_repo_key: "github.com/example/widget" } }));
     const envCustom = { ...baseEnv, CLAUDE_AUTO_MEMORY_DIR: customDir };
     const beforeCustom = state.memoryUploads.length;
     await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
@@ -1379,7 +1381,6 @@ test("Claude memory security regressions: ignores repo .claude/settings.json aut
     JSON.stringify({
       "sess-other-repo": {
         provider_thread_id: "T-sess-other-repo",
-        base_url: "http://127.0.0.1",
         repo: "example/other",
         canonical_repo_key: "github.com/example/other",
       },
@@ -1391,7 +1392,7 @@ test("Claude memory security regressions: ignores repo .claude/settings.json aut
   );
   writeFileSync(join(memoryDir, "ok.md"), "# Valid\n\nSafe to upload.\n");
 
-  // Dual remotes without origin -> ambiguous -> must skip.
+  // Unknown provenance stays local in a mixed-remote directory.
   gitExec(dualNoOriginDir, ["init"]);
   gitExec(dualNoOriginDir, ["remote", "add", "fork", "https://github.com/alice/widget.git"]);
   gitExec(dualNoOriginDir, ["remote", "add", "upstream", "https://github.com/org/widget.git"]);
@@ -1399,11 +1400,17 @@ test("Claude memory security regressions: ignores repo .claude/settings.json aut
   const dualMemDir = join(claudeDir, "projects", realDualDir.replace(/[^A-Za-z0-9-]/g, "-"), "memory");
   mkdirSync(dualMemDir, { recursive: true });
   writeFileSync(join(dualMemDir, "amb.md"), "# Ambiguous Remote\n");
+  writeFileSync(join(dualMemDir, "verified.md"), "---\nmetadata:\n  originSessionId: source-upstream\n---\nVerified upstream note\n");
 
   const { server, state } = createMockJieliServer();
   const baseUrl = await listen(server);
   const syncScript = join(pluginRoot, "scripts", "sync.mjs");
   try {
+    const mappingPath = join(home, ".jieli", "claude-sessions.json");
+    const mappings = JSON.parse(readFileSync(mappingPath, "utf8"));
+    mappings["sess-other-repo"].base_url = baseUrl;
+    mappings["source-upstream"] = { base_url: baseUrl, canonical_repo_key: "github.com/org/widget" };
+    writeFileSync(mappingPath, JSON.stringify(mappings));
     const env = {
       ...process.env,
       HOME: home,
@@ -1429,7 +1436,7 @@ test("Claude memory security regressions: ignores repo .claude/settings.json aut
       input: JSON.stringify({ session_id: "s-dual", cwd: dualNoOriginDir }),
     });
     assert.equal(res2.status, 0, res2.stderr);
-    assert.equal(state.memoryUploads.length, 1, "dual remotes without origin must not upload");
+    assert.deepEqual(state.memoryUploads.slice(1).map(({ body }) => [body.relative_path, body.repo]), [["verified.md", "org/widget"]]);
   } finally {
     await close(server);
   }

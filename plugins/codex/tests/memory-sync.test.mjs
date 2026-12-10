@@ -53,8 +53,8 @@ test("A2/A7 Codex rollout summaries enforce strict repo attribution, skip global
   writeFileSync(
     join(home, ".jieli", "codex-sessions.json"),
     JSON.stringify({
-      "sess-match": { provider_thread_id: "T-sess-match", base_url: "http://127.0.0.1", repo: "example/alpha" },
-      "sess-conflict": { provider_thread_id: "T-sess-conflict", base_url: "http://127.0.0.1", repo: "example/beta" },
+      "sess-match": { provider_thread_id: "T-sess-match", repo: "example/alpha" },
+      "sess-conflict": { provider_thread_id: "T-sess-conflict", repo: "example/beta" },
     }),
   );
 
@@ -93,6 +93,10 @@ test("A2/A7 Codex rollout summaries enforce strict repo attribution, skip global
   const syncScript = join(pluginRoot, "scripts", "sync.mjs");
 
   try {
+    const mappingPath = join(home, ".jieli", "codex-sessions.json");
+    const mappings = JSON.parse(readFileSync(mappingPath, "utf8"));
+    for (const entry of Object.values(mappings)) entry.base_url = baseUrl;
+    writeFileSync(mappingPath, JSON.stringify(mappings));
     const env = {
       ...process.env,
       HOME: home,
@@ -140,6 +144,39 @@ test("A2/A7 Codex rollout summaries enforce strict repo attribution, skip global
     assert.equal(state.memoryUploads.length, 3);
     assert.equal(state.memoryUploads[2].body.relative_path, "rollout_summaries/delayed-evidence.md");
     assert.equal(state.memoryUploads[2].body.origin_provider_thread_id, "T-sess-delayed");
+  } finally {
+    await close(server);
+  }
+});
+
+test("Codex hook uses the transcript's tracking remote even after checkout changes", async () => {
+  const home = makeTempDir("jieli-codex-remote-");
+  const repo = join(home, "repo");
+  initGitRepo(repo, "https://private.example/org/private");
+  for (const args of [["remote", "add", "github", "https://github.com/org/public"], ["branch", "public/main"], ["config", "branch.public/main.remote", "github"], ["config", "branch.public/main.merge", "refs/heads/main"]]) {
+    const result = spawnSync("git", args, { cwd: repo, encoding: "utf8" });
+    assert.equal(result.status, 0, result.stderr);
+  }
+  const transcript = join(home, "session.jsonl");
+  writeFileSync(transcript, [
+    { type: "session_meta", payload: { id: "repo-session", cwd: repo, git: { branch: "public/main" } } },
+    { type: "event_msg", payload: { type: "user_message", message: "public checkout" } },
+  ].map(entry => JSON.stringify(entry)).join("\n"));
+  const summaries = join(home, ".codex", "memories", "rollout_summaries");
+  mkdirSync(summaries, { recursive: true });
+  writeFileSync(join(summaries, "known.md"), `thread_id: repo-session\ncwd: ${repo}\n\nKnown origin`);
+  writeFileSync(join(summaries, "unknown.md"), `thread_id: unknown\ncwd: ${repo}\n\nNo branch evidence`);
+
+  const { server, state } = createMockJieliServer({ uploadResponse: { success: true, data: { repo_url: "https://github.com/org/public" } } });
+  const baseUrl = await listen(server);
+  try {
+    const result = await runNode([join(pluginRoot, "scripts", "sync.mjs"), "--trigger", "sessionstart", "--jieli-hook"], {
+      env: { ...process.env, HOME: home, CODEX_HOME: join(home, ".codex"), JIELI_BASE_URL: baseUrl, JIELI_API_KEY: "local-test-key" },
+      input: JSON.stringify({ cwd: repo, transcript_path: transcript, session_id: "repo-session" }),
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(state.uploads[0]?.body.repo_url, "https://github.com/org/public");
+    assert.deepEqual(state.memoryUploads.map(({ body }) => [body.relative_path, body.repo]), [["rollout_summaries/known.md", "org/public"]]);
   } finally {
     await close(server);
   }
@@ -210,7 +247,6 @@ test("Codex rollout summary parser handles unknown keys, strips bulleted/bolded 
     JSON.stringify({
       "sess-gh": {
         provider_thread_id: "T-sess-gh",
-        base_url: "http://127.0.0.1",
         repo: "example/alpha",
         canonical_repo_key: "github.com/example/alpha",
       },
@@ -233,6 +269,10 @@ test("Codex rollout summary parser handles unknown keys, strips bulleted/bolded 
   const baseUrl = await listen(server);
   const syncScript = join(pluginRoot, "scripts", "sync.mjs");
   try {
+    const mappingPath = join(home, ".jieli", "codex-sessions.json");
+    const mappings = JSON.parse(readFileSync(mappingPath, "utf8"));
+    mappings["sess-gh"].base_url = baseUrl;
+    writeFileSync(mappingPath, JSON.stringify(mappings));
     const env = {
       ...process.env,
       HOME: home,

@@ -472,9 +472,9 @@ async function syncMain(args) {
             (path) => uploadAttachmentCached(path, baseUrl, apiKey),
             (data, mediaType) => uploadAttachmentData(data, mediaType, baseUrl, apiKey),
           );
-          await uploadPayload(payload, baseUrl, apiKey);
+          const { data } = await uploadPayload(payload, baseUrl, apiKey);
           const providerThreadId = payload.thread.id;
-          const parsedRepo = normalizeRepoFromUrl(payload.repo_url);
+          const parsedRepo = normalizeRepoFromUrl(data?.repo_url);
           writeSessionMapping(codexSessionId(providerThreadId), baseUrl, providerThreadId, transcriptPath, parsedRepo?.repo || "", payload.thread.cwd || "", parsedRepo?.canonicalKey || "");
           startArchiveSyncWorker();
         }
@@ -498,18 +498,14 @@ async function syncMain(args) {
   return 0;
 }
 
-function lookupCodexSessionRepo(threadId, sessionMapping, resolveRepo) {
+function lookupCodexSessionRepo(threadId, sessionMapping, baseUrl) {
   const cleanId = codexSessionId(threadId);
   if (!cleanId) return null;
   const entry = sessionMapping[cleanId] || sessionMapping[threadId];
-  if (!entry || typeof entry !== "object") return null;
+  if (!entry || typeof entry !== "object" || entry.base_url !== baseUrl.replace(/\/+$/, "")) return null;
   const canonicalKey = typeof entry.canonical_repo_key === "string" ? entry.canonical_repo_key.trim().toLowerCase() : "";
   const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
   if (canonicalKey || repo) return { canonicalKey, repo };
-  if (typeof entry.cwd === "string" && entry.cwd.trim()) {
-    const resolved = resolveRepo(entry.cwd.trim());
-    if (resolved.status === "ok") return { canonicalKey: resolved.canonicalKey, repo: resolved.repo };
-  }
   return null;
 }
 
@@ -524,7 +520,7 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
   const home = options.home || homeDir();
   const cwd = String(hookData?.cwd || "").trim() || process.cwd();
   const currentRepo = resolveGitRepoIdentity(cwd);
-  if (currentRepo.status !== "ok") {
+  if (!currentRepo.repositories?.length) {
     if (currentRepo.status === "ambiguous") {
       logHookError(`memory skip ${PROVIDER}: ${currentRepo.reason}`);
     }
@@ -560,12 +556,13 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
       }
       const sessionMapping = readJson(join(home, ".jieli", SESSION_MAPPING_FILE), {});
       const candidates = [];
-      const repos = new Map([[cwd, currentRepo]]);
-      const resolveRepo = (path) => {
-        if (!repos.has(path)) repos.set(path, resolveGitRepoIdentity(path));
-        return repos.get(path);
+      const repos = new Map([[JSON.stringify([cwd, ""]), currentRepo]]);
+      const resolveRepo = (path, branch = "") => {
+        const key = JSON.stringify([path, branch]);
+        if (!repos.has(key)) repos.set(key, resolveGitRepoIdentity(path, branch));
+        return repos.get(key);
       };
-      const cachePath = join(home, ".jieli", "memory-manifests", `codex-headers-v1-${sourceId}.json`);
+      const cachePath = join(home, ".jieli", "memory-manifests", `codex-headers-v2-${sourceId}.json`);
       const previous = readJson(cachePath, {});
       const headers = Object.create(null);
       let changed = false;
@@ -594,20 +591,14 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
           const summary = readSummary();
           if (!summary) continue;
           body = summary.sanitizedBody;
-          parsed = { signature: file.signature, cwd: summary.cwd, threadId: summary.threadId, updatedAt: summary.updatedAt, title: summary.title, empty: !body };
+          parsed = { signature: file.signature, cwd: summary.cwd, branch: summary.gitBranch, threadId: summary.threadId, updatedAt: summary.updatedAt, title: summary.title, empty: !body };
           changed = true;
         }
         headers[file.relativePath] = parsed;
         if (parsed.empty) continue;
-        const threadRepo = parsed.threadId ? lookupCodexSessionRepo(parsed.threadId, sessionMapping, resolveRepo) : null;
-        const cwdRepoInfo = parsed.cwd ? resolveRepo(parsed.cwd) : { status: "missing" };
-        if (cwdRepoInfo.status === "ambiguous") {
-          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: cwd_repo_ambiguous`);
-          continue;
-        }
-        const cwdRepo = cwdRepoInfo.status === "ok"
-          ? { canonicalKey: cwdRepoInfo.canonicalKey, repo: cwdRepoInfo.repo }
-          : null;
+        const threadRepo = parsed.threadId ? lookupCodexSessionRepo(parsed.threadId, sessionMapping, baseUrl) : null;
+        const cwdRepoInfo = parsed.cwd ? resolveRepo(parsed.cwd, parsed.branch) : null;
+        const cwdRepo = cwdRepoInfo?.status === "ok" ? cwdRepoInfo : null;
 
         if (threadRepo && cwdRepo && !repoIdentityMatches(threadRepo, cwdRepo)) {
           logHookError(`memory skip ${PROVIDER} ${file.relativePath}: repo_evidence_conflict`);
@@ -618,13 +609,14 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
           logHookError(`memory skip ${PROVIDER} ${file.relativePath}: insufficient_repo_evidence`);
           continue;
         }
-        if (!repoIdentityMatches(candidateRepo, currentRepo)) {
-          continue;
-        }
+        if (cwdRepoInfo?.repositories?.length && !cwdRepoInfo.repositories.some(repo => repoIdentityMatches(candidateRepo, repo))) continue;
+        const matches = currentRepo.repositories.filter(repo => repoIdentityMatches(candidateRepo, repo));
+        if (matches.length !== 1) continue;
+        const [repo] = matches;
 
         candidates.push({
-          repo: currentRepo.repo,
-          repoUrl: currentRepo.repoUrl,
+          repo: repo.repo,
+          repoUrl: repo.repoUrl,
           relativePath: `rollout_summaries/${file.relativePath}`,
           kind: "session_summary",
           memoryType: "session_summary",
@@ -732,7 +724,8 @@ async function buildPayloadFromHook(hookData, baseUrl = null, imageUploader = nu
   return {
     provider: PROVIDER,
     repo: "",
-    repo_url: repoUrlFromCwd(cwd),
+    repo_url: resolveGitRepoIdentity(cwd, transcript.branch).repoUrl || "",
+    repo_from_session: true,
     ...collectGitEvidence({provider: PROVIDER, sessionId, cwd, messages, cacheDir: join(homeDir(), ".jieli", "git-provenance")}),
     branch,
     source_url: `${base}/threads/${providerThreadId}`,

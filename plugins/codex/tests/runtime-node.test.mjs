@@ -650,7 +650,7 @@ test("normalizes Codex repo metadata, data URL images, local image events, and a
   );
 
   assert.equal(payload.repo, "");
-  assert.equal(payload.repo_url, "git@home.pika12.com:guoyb/jieli.git");
+  assert.equal(payload.repo_url, "https://home.pika12.com/guoyb/jieli");
   assert.deepEqual(dataUploads, [{ data: imageData, mediaType: "image/png" }]);
   assert.deepEqual(pathUploads, [imagePath]);
   assert.deepEqual(payload.thread.messages[0].content, [

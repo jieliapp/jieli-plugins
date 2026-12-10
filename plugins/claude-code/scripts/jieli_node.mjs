@@ -458,9 +458,9 @@ async function syncMain(args) {
             await waitForTranscriptFlush(transcriptPath);
           }
           const payload = await buildPayloadFromHook(hookData, baseUrl, (path) => uploadAttachmentCached(path, baseUrl, apiKey));
-          await uploadPayload(payload, baseUrl, apiKey);
+          const { data } = await uploadPayload(payload, baseUrl, apiKey);
           const providerThreadId = payload.thread.id;
-          const parsedRepo = normalizeRepoFromUrl(payload.repo_url);
+          const parsedRepo = normalizeRepoFromUrl(data?.repo_url);
           writeSessionMapping(claudeSessionId(providerThreadId), baseUrl, providerThreadId, parsedRepo?.repo || "", parsedRepo?.canonicalKey || "");
         }
       } finally {
@@ -566,12 +566,11 @@ async function resolveClaudeMemoryDirectory(hookData, repoInfo, home = homeDir()
   return { status: "missing", reason: "memory_dir_not_found" };
 }
 
-function lookupClaudeOriginSessionRepo(originSessionId, memoryDir, home = homeDir()) {
+function lookupClaudeOriginSessionRepo(originSessionId, memoryDir, mapping, baseUrl) {
   const cleanId = claudeSessionId(originSessionId);
   if (!cleanId || !isSafeSessionId(cleanId)) return null;
-  const mapping = readJson(join(home, ".jieli", "claude-sessions.json"), {});
   const entry = mapping[cleanId];
-  if (entry && typeof entry === "object") {
+  if (entry && typeof entry === "object" && entry.base_url === baseUrl.replace(/\/+$/, "")) {
     const canonicalKey = typeof entry.canonical_repo_key === "string" ? entry.canonical_repo_key.trim().toLowerCase() : "";
     const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
     if (canonicalKey || repo) return { canonicalKey, repo };
@@ -587,7 +586,7 @@ function lookupClaudeOriginSessionRepo(originSessionId, memoryDir, home = homeDi
         try {
           const parsed = JSON.parse(line);
           if (typeof parsed?.cwd === "string" && parsed.cwd.trim()) {
-            const originRepo = resolveGitRepoIdentity(parsed.cwd.trim());
+            const originRepo = resolveGitRepoIdentity(parsed.cwd.trim(), parsed.gitBranch || parsed.git_branch);
             if (originRepo.status === "ok") {
               return { canonicalKey: originRepo.canonicalKey, repo: originRepo.repo };
             }
@@ -607,7 +606,7 @@ async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}
   const home = options.home || homeDir();
   const cwd = String(hookData?.cwd || "").trim() || process.cwd();
   const repoInfo = resolveGitRepoIdentity(cwd);
-  if (repoInfo.status !== "ok") {
+  if (!repoInfo.repositories?.length) {
     if (repoInfo.status === "ambiguous") {
       logHookError(`memory skip ${PROVIDER}: ${repoInfo.reason}`);
     }
@@ -635,12 +634,13 @@ async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}
     collectCandidates: ({ reportSkipped }) => {
       const { files, skipped } = collectRegularMarkdownFiles(memDirResult.dir, { metadataOnly: true });
       for (const item of skipped) {
-        reportSkipped(item, repoInfo.repo);
+        reportSkipped(item, repoInfo.repo || "");
       }
       const cachePath = join(home, ".jieli", "memory-manifests", `claude-meta-v1-${sourceId}.json`);
       const previous = readJson(cachePath, {});
       const metaCache = Object.create(null);
       const originRepoCache = new Map();
+      const mapping = readJson(join(home, ".jieli", "claude-sessions.json"), {});
       let cacheChanged = false;
       const candidates = [];
 
@@ -674,28 +674,27 @@ async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}
           if (!originRepoCache.has(originSessionId)) {
             originRepoCache.set(
               originSessionId,
-              lookupClaudeOriginSessionRepo(originSessionId, memDirResult.isCustom ? null : memDirResult.dir, home),
+              lookupClaudeOriginSessionRepo(originSessionId, memDirResult.isCustom ? null : memDirResult.dir, mapping, baseUrl),
             );
           }
           originRepo = originRepoCache.get(originSessionId);
         }
-        if (memDirResult.isCustom && (!originRepo?.canonicalKey || originRepo.canonicalKey !== repoInfo.canonicalKey)) {
+        if (memDirResult.isCustom && !originRepo?.canonicalKey) {
           logHookError(`memory skip ${PROVIDER} ${file.relativePath}: custom_dir_origin_unverified`);
           continue;
         }
-        if (originRepo) {
-          const conflict = originRepo.canonicalKey
-            ? originRepo.canonicalKey !== repoInfo.canonicalKey
-            : originRepo.repo.toLowerCase() !== repoInfo.repo.toLowerCase();
-          if (conflict) {
-            logHookError(`memory skip ${PROVIDER} ${file.relativePath}: origin_session_repo_conflict`);
-            continue;
-          }
+        const matches = originRepo ? repoInfo.repositories.filter(repo => originRepo.canonicalKey
+          ? originRepo.canonicalKey === repo.canonicalKey
+          : originRepo.repo.toLowerCase() === repo.repo.toLowerCase()) : repoInfo.repositories;
+        if (matches.length !== 1) {
+          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: memory_repo_unresolved`);
+          continue;
         }
+        const [repo] = matches;
         const isIndex = file.relativePath === "MEMORY.md";
         candidates.push({
-          repo: repoInfo.repo,
-          repoUrl: repoInfo.repoUrl,
+          repo: repo.repo,
+          repoUrl: repo.repoUrl,
           relativePath: file.relativePath,
           kind: isIndex ? "index" : "topic",
           memoryType: meta.memoryType || "",
@@ -760,7 +759,8 @@ async function buildPayloadFromHook(hookData, baseUrl = null, imageUploader = nu
   return {
     provider: PROVIDER,
     repo: "",
-    repo_url: repoUrlFromCwd(cwd),
+    repo_url: resolveGitRepoIdentity(cwd, transcript.branch).repoUrl || "",
+    repo_from_session: true,
     ...collectGitEvidence({provider: PROVIDER, sessionId, cwd, messages, cacheDir: join(homeDir(), ".jieli", "git-provenance")}),
     branch,
     source_url: base ? `${base}/threads/${providerThreadId}` : "",
@@ -1409,8 +1409,9 @@ async function syncMissingSessionFromHook(hookData, trigger) {
       baseUrl,
       (path) => uploadAttachmentCached(path, baseUrl, apiKey),
     );
-    await uploadPayload(payload, baseUrl, apiKey);
-    writeSessionMapping(claudeSessionId(payload.thread.id), baseUrl, payload.thread.id);
+    const { data } = await uploadPayload(payload, baseUrl, apiKey);
+    const repo = normalizeRepoFromUrl(data?.repo_url);
+    writeSessionMapping(claudeSessionId(payload.thread.id), baseUrl, payload.thread.id, repo?.repo, repo?.canonicalKey);
   } catch (error) {
     logHookError(`sync ${trigger}: ${formatError(error)}`);
   } finally {

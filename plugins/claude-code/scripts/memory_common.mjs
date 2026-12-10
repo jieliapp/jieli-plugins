@@ -78,7 +78,7 @@ function gitRun(cwd, args) {
   return result.status === 0 ? result.stdout.trim() : "";
 }
 
-export function resolveGitRepoIdentity(cwd) {
+export function resolveGitRepoIdentity(cwd, branch = "") {
   const targetCwd = String(cwd || "").trim();
   if (!targetCwd || !existsSync(targetCwd)) {
     return { status: "missing", reason: "cwd_missing" };
@@ -104,47 +104,36 @@ export function resolveGitRepoIdentity(cwd) {
     // keep topLevel
   }
 
-  const originUrl = gitRun(targetCwd, ["config", "--get", "remote.origin.url"]);
-  if (originUrl) {
-    const parsed = normalizeRepoFromUrl(originUrl);
-    if (!parsed) return { status: "missing", reason: "invalid_origin_remote" };
-    return {
-      status: "ok",
-      repo: parsed.repo,
-      repoUrl: parsed.repoUrl,
-      canonicalKey: parsed.canonicalKey,
-      topLevel: realTopLevel,
-      commonDir,
-      remoteName: "origin",
-    };
-  }
-
   const remoteNames = gitRun(targetCwd, ["remote"])
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter(Boolean);
   const uniqueRepos = new Map();
+  const remotes = new Map();
   for (const name of remoteNames) {
     const remoteUrl = gitRun(targetCwd, ["config", "--get", `remote.${name}.url`]);
     const parsed = normalizeRepoFromUrl(remoteUrl);
-    if (parsed) uniqueRepos.set(parsed.canonicalKey, { ...parsed, remoteName: name });
+    if (parsed) {
+      const identity = { ...parsed, remoteName: name };
+      uniqueRepos.set(parsed.canonicalKey, identity);
+      remotes.set(name, identity);
+    }
+  }
+  const checkout = { topLevel: realTopLevel, commonDir, repositories: [...uniqueRepos.values()] };
+  const branchName = String(branch || "").replace(/^refs\/heads\//, "");
+  const upstream = branchName && gitRun(targetCwd, ["config", "--get", `branch.${branchName}.merge`])
+    ? gitRun(targetCwd, ["config", "--get", `branch.${branchName}.remote`]) : "";
+  if (upstream && upstream !== ".") {
+    const identity = remotes.get(upstream);
+    return identity ? { status: "ok", ...checkout, ...identity } : { status: "ambiguous", reason: "invalid_tracking_remote", ...checkout };
   }
   if (uniqueRepos.size === 1) {
-    const only = [...uniqueRepos.values()][0];
-    return {
-      status: "ok",
-      repo: only.repo,
-      repoUrl: only.repoUrl,
-      canonicalKey: only.canonicalKey,
-      topLevel: realTopLevel,
-      commonDir,
-      remoteName: only.remoteName,
-    };
+    return { status: "ok", ...checkout, ...checkout.repositories[0] };
   }
   if (uniqueRepos.size > 1) {
-    return { status: "ambiguous", reason: "multiple_remotes_without_origin" };
+    return { status: "ambiguous", reason: "multiple_repos_without_tracking_remote", ...checkout };
   }
-  return { status: "missing", reason: "no_git_remote" };
+  return { status: "missing", reason: "no_git_remote", ...checkout };
 }
 
 export function getOrCreateDeviceId(home = homedir()) {
@@ -564,6 +553,7 @@ export async function syncMemoryCandidates({
     const safeSource = String(sourceId || "default").replace(/[^A-Za-z0-9_-]/g, "");
     const manifestPath = join(home, ".jieli", "memory-manifests", `${scopeKey}-${provider}-${safeSource}.json`);
     const scope = readJsonSafe(manifestPath, {});
+    const uploadedPaths = new Set(Object.values(scope).filter(item => item?.public_id).map(item => item.relative_path));
     const oversizedLogs =
       scope.__oversized_logs && typeof scope.__oversized_logs === "object" && !Array.isArray(scope.__oversized_logs)
         ? { ...scope.__oversized_logs }
@@ -611,6 +601,10 @@ export async function syncMemoryCandidates({
     for (const candidate of resolvedCandidates) {
       const entryKey = `${candidate.repo.toLowerCase()}|${provider}|${sourceId}|${candidate.relativePath}`;
       const existing = scope[entryKey];
+      if (!existing?.public_id && uploadedPaths.has(candidate.relativePath)) {
+        reportSkipped({ relativePath: candidate.relativePath, reason: "previously_uploaded_under_other_repo" });
+        continue;
+      }
       if (candidate.signature && existing?.public_id && existing.signature === candidate.signature) {
         if (Object.prototype.hasOwnProperty.call(oversizedLogs, candidate.relativePath)) {
           delete oversizedLogs[candidate.relativePath];
@@ -680,6 +674,7 @@ export async function syncMemoryCandidates({
         }
         dirty = true;
         uploaded += 1;
+        uploadedPaths.add(candidate.relativePath);
       } catch (error) {
         errors += 1;
         log(`memory upload ${provider} ${candidate.relativePath}: ${error?.message || String(error)}`);
