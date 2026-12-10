@@ -7,18 +7,37 @@ import {
   mkdirSync,
   openSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, extname, join } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { captureSummaryStatsBaseline, summaryStatsForUpload } from "./summary_stats.mjs";
 
 import { collectGitEvidence } from "./git_provenance.mjs";
 import { injectTrailer } from "./shell_commands.mjs";
+import {
+  acquireMemorySourceLock,
+  collectRegularMarkdownFiles,
+  computeSourceId,
+  encodeClaudeProjectPath,
+  normalizeRepoFromUrl,
+  parseMarkdownFrontmatter,
+  readJsonSafe,
+  releaseMemorySourceLock,
+  resolveGitRepoIdentity,
+  syncMemoryCandidates,
+  writeJsonAtomicSafe,
+} from "./memory_common.mjs";
+import {
+  fetchUnifiedFind,
+  fetchUnifiedRead,
+  formatUnifiedFindMarkdown,
+} from "./unified_cli.mjs";
 
 const PROVIDER = "claude_code";
 const DEFAULT_BASE_URL = "https://jieli.app";
@@ -36,7 +55,9 @@ const SHELL_TOOL_NAMES = new Set(["Bash"]);
 const CONFIG_BASE_URL_ENV_NAMES = ["JIELI_BASE_URL", "CLAUDE_PLUGIN_OPTION_BASE_URL"];
 const CONFIG_API_KEY_ENV_NAMES = ["JIELI_API_KEY", "CLAUDE_PLUGIN_OPTION_API_KEY"];
 const HELPER_COMMANDS = {
- "blame": { booleanOptions: [], needsApiKey: true },
+  blame: { booleanOptions: [], needsApiKey: true },
+  find: { booleanOptions: [], needsApiKey: true },
+  read: { booleanOptions: ["truncate-tool-results"], needsApiKey: true },
   "read-thread": { booleanOptions: ["truncate-tool-results"], needsApiKey: true },
   "find-threads": { booleanOptions: [], needsApiKey: true },
   "handoff-info": { booleanOptions: [], needsApiKey: false },
@@ -66,7 +87,7 @@ const SUPPORTED_IMAGE_MEDIA_TYPES = new Map([
 const pluginRoot = process.env.CLAUDE_PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), "..");
 
 function usage() {
-  console.error("Usage: jieli_node.mjs <sync|commit-trailer|read-thread|find-threads|handoff-info> [args...]");
+  console.error("Usage: jieli_node.mjs <sync|commit-trailer|find|read|read-thread|find-threads|handoff-info> [args...]");
 }
 
 export async function main(forcedCommand = "") {
@@ -76,6 +97,8 @@ export async function main(forcedCommand = "") {
   try {
     if (command === "sync") return await syncMain(args);
     if (command === "commit-trailer") return await commitTrailerMain(args);
+    if (command === "find") return await findMain(args);
+    if (command === "read") return await readMain(args);
     if (command === "read-thread") return await readThreadMain(args);
     if (command === "blame") return await runBlame(createCommandRuntime("blame", args));
     if (command === "find-threads") return await findThreadsMain(args);
@@ -407,6 +430,9 @@ function loadHookStdin() {
 async function syncMain(args) {
   const opts = parseArgs(args, { boolean: new Set(["jieli-hook"]) });
   let hookData = {};
+  let baseUrl = "";
+  let apiKey = "";
+  let configured = false;
   try {
     hookData = loadHookStdin();
     hookData.trigger = opts.trigger || "";
@@ -418,30 +444,243 @@ async function syncMain(args) {
       if (Object.keys(response).length) console.log(JSON.stringify(response));
       throw new Error(missing.join(", "));
     }
+    baseUrl = (optionalEnv("JIELI_BASE_URL", "CLAUDE_PLUGIN_OPTION_BASE_URL") || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    apiKey = requiredEnv("JIELI_API_KEY", "CLAUDE_PLUGIN_OPTION_API_KEY");
+    configured = true;
+
     const sessionId = hookData.session_id || "";
     const lock = acquireSyncLock(sessionId);
-    if (!lock.acquired) return 0;
-    try {
-      const transcriptPath = typeof hookData.transcript_path === "string" ? hookData.transcript_path : "";
-      if (transcriptPath && !existsSync(transcriptPath)) return 0;
-      if (TRANSCRIPT_FLUSH_TRIGGERS.has(String(opts.trigger || "").toLowerCase()) && transcriptPath) {
-        await waitForTranscriptFlush(transcriptPath);
+    if (lock.acquired) {
+      try {
+        const transcriptPath = typeof hookData.transcript_path === "string" ? hookData.transcript_path : "";
+        if (transcriptPath && existsSync(transcriptPath)) {
+          if (TRANSCRIPT_FLUSH_TRIGGERS.has(String(opts.trigger || "").toLowerCase())) {
+            await waitForTranscriptFlush(transcriptPath);
+          }
+          const payload = await buildPayloadFromHook(hookData, baseUrl, (path) => uploadAttachmentCached(path, baseUrl, apiKey));
+          await uploadPayload(payload, baseUrl, apiKey);
+          const providerThreadId = payload.thread.id;
+          const parsedRepo = normalizeRepoFromUrl(payload.repo_url);
+          writeSessionMapping(claudeSessionId(providerThreadId), baseUrl, providerThreadId, parsedRepo?.repo || "", parsedRepo?.canonicalKey || "");
+        }
+      } finally {
+        releaseSyncLock(lock);
       }
-      const baseUrl = (optionalEnv("JIELI_BASE_URL", "CLAUDE_PLUGIN_OPTION_BASE_URL") || DEFAULT_BASE_URL).replace(/\/+$/, "");
-      const apiKey = requiredEnv("JIELI_API_KEY", "CLAUDE_PLUGIN_OPTION_API_KEY");
-      const payload = await buildPayloadFromHook(hookData, baseUrl, (path) => uploadAttachmentCached(path, baseUrl, apiKey));
-      await uploadPayload(payload, baseUrl, apiKey);
-      const providerThreadId = payload.thread.id;
-      writeSessionMapping(claudeSessionId(providerThreadId), baseUrl, providerThreadId);
-    } finally {
-      releaseSyncLock(lock);
     }
   } catch (error) {
     const response = buildQuotaExceededHookResponse(opts.trigger || "", error, hookData.session_id || "");
     if (Object.keys(response).length) console.log(JSON.stringify(response));
     logHookError(`sync ${opts.trigger || ""}: ${formatError(error)}`);
   }
+
+  if (configured) {
+    try {
+      await syncClaudeProjectMemories(hookData, baseUrl, apiKey);
+    } catch (error) {
+      logHookError(`memory sync ${opts.trigger || ""}: ${formatError(error)}`);
+    }
+  }
   return 0;
+}
+
+const CLAUDE_MEMORY_DIR_OWNERS_FILE = "claude-memory-dir-owners.json";
+
+function readClaudeAutoMemorySetting(settingsFile) {
+  const settings = readJsonSafe(settingsFile, {});
+  const raw = typeof settings.autoMemoryDirectory === "string" ? settings.autoMemoryDirectory.trim() : "";
+  return raw;
+}
+
+function expandHomeDir(rawPath, home = homeDir()) {
+  if (rawPath === "~") return home;
+  if (rawPath.startsWith("~/")) return join(home, rawPath.slice(2));
+  return rawPath;
+}
+
+const SAFE_SESSION_ID_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+
+function isSafeSessionId(value) {
+  return SAFE_SESSION_ID_RE.test(value) && value !== "." && value !== "..";
+}
+
+async function resolveClaudeMemoryDirectory(hookData, repoInfo, home = homeDir()) {
+  const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR || join(home, ".claude");
+  const envCustom = String(process.env.CLAUDE_AUTO_MEMORY_DIR || "").trim();
+  // Never honor checked-in <repo>/.claude/settings.json for autoMemoryDirectory
+  // to prevent untrusted repositories from exfiltrating arbitrary local .md files.
+  const projectLocalCustom = readClaudeAutoMemorySetting(join(repoInfo.topLevel, ".claude", "settings.local.json"));
+  const userCustom = readClaudeAutoMemorySetting(join(claudeConfigDir, "settings.json"));
+
+  if (!envCustom && !projectLocalCustom && userCustom) {
+    return { status: "ambiguous", reason: "user_global_custom_memory_dir_ambiguous" };
+  }
+
+  const customRaw = envCustom || projectLocalCustom;
+  if (customRaw) {
+    const expanded = expandHomeDir(customRaw, home);
+    const resolvedDir = isAbsolute(expanded) ? expanded : resolve(repoInfo.topLevel, expanded);
+    if (!existsSync(resolvedDir)) return { status: "missing", reason: "custom_memory_dir_missing" };
+    let realDir = resolvedDir;
+    try {
+      realDir = realpathSync(resolvedDir);
+    } catch {
+      return { status: "missing", reason: "custom_memory_dir_unreadable" };
+    }
+    const ownersLock = await acquireMemorySourceLock("claude-custom-dir-owners", home);
+    try {
+      const ownersPath = join(home, ".jieli", CLAUDE_MEMORY_DIR_OWNERS_FILE);
+      const owners = readJsonSafe(ownersPath, {});
+      const existingRepos = new Set(Array.isArray(owners[realDir]) ? owners[realDir] : []);
+      existingRepos.add(repoInfo.canonicalKey);
+      owners[realDir] = [...existingRepos].sort();
+      writeJsonAtomicSafe(ownersPath, owners);
+      if (existingRepos.size > 1) {
+        return { status: "ambiguous", reason: "shared_custom_memory_dir_ambiguous" };
+      }
+    } finally {
+      releaseMemorySourceLock(ownersLock);
+    }
+    return { status: "ok", dir: realDir, isCustom: true };
+  }
+
+  const candidateDirs = [];
+  const projectsRoot = join(claudeConfigDir, "projects");
+  const transcriptPath = typeof hookData?.transcript_path === "string" ? hookData.transcript_path.trim() : "";
+  if (transcriptPath) {
+    const projectDir = dirname(transcriptPath);
+    if (dirname(projectDir) === projectsRoot || projectDir.startsWith(`${projectsRoot}/`) || projectDir.startsWith(`${projectsRoot}\\`)) {
+      candidateDirs.push(join(projectDir, "memory"));
+    }
+  }
+  candidateDirs.push(join(projectsRoot, encodeClaudeProjectPath(repoInfo.topLevel), "memory"));
+  if (repoInfo.commonDir) {
+    const mainWorktreeRoot = dirname(repoInfo.commonDir);
+    if (mainWorktreeRoot && mainWorktreeRoot !== repoInfo.topLevel) {
+      candidateDirs.push(join(projectsRoot, encodeClaudeProjectPath(mainWorktreeRoot), "memory"));
+    }
+  }
+
+  let fallbackDir = "";
+  const seen = new Set();
+  for (const dir of candidateDirs) {
+    if (!existsSync(dir)) continue;
+    let realDir = "";
+    try {
+      realDir = realpathSync(dir);
+    } catch {
+      continue;
+    }
+    if (seen.has(realDir)) continue;
+    seen.add(realDir);
+    if (!fallbackDir) fallbackDir = realDir;
+    const { files } = collectRegularMarkdownFiles(realDir);
+    if (files.length > 0) {
+      return { status: "ok", dir: realDir, isCustom: false };
+    }
+  }
+  if (fallbackDir) return { status: "ok", dir: fallbackDir, isCustom: false };
+  return { status: "missing", reason: "memory_dir_not_found" };
+}
+
+function lookupClaudeOriginSessionRepo(originSessionId, memoryDir, home = homeDir()) {
+  const cleanId = claudeSessionId(originSessionId);
+  if (!cleanId || !isSafeSessionId(cleanId)) return null;
+  const mapping = readJson(join(home, ".jieli", "claude-sessions.json"), {});
+  const entry = mapping[cleanId];
+  if (entry && typeof entry === "object") {
+    const canonicalKey = typeof entry.canonical_repo_key === "string" ? entry.canonical_repo_key.trim().toLowerCase() : "";
+    const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
+    if (canonicalKey || repo) return { canonicalKey, repo };
+  }
+  const siblingTranscript = join(dirname(memoryDir), `${cleanId}.jsonl`);
+  if (existsSync(siblingTranscript)) {
+    try {
+      const lines = readFileSync(siblingTranscript, "utf8").split(/\r?\n/).slice(0, 40);
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        const parsed = JSON.parse(line);
+        if (typeof parsed?.cwd === "string" && parsed.cwd.trim()) {
+          const originRepo = resolveGitRepoIdentity(parsed.cwd.trim());
+          if (originRepo.status === "ok") {
+            return { canonicalKey: originRepo.canonicalKey, repo: originRepo.repo };
+          }
+        }
+      }
+    } catch {
+      // missing or unreadable origin transcript does not block sync
+    }
+  }
+  return null;
+}
+
+async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}) {
+  const home = options.home || homeDir();
+  const cwd = String(hookData?.cwd || "").trim() || process.cwd();
+  const repoInfo = resolveGitRepoIdentity(cwd);
+  if (repoInfo.status !== "ok") {
+    if (repoInfo.status === "ambiguous") {
+      logHookError(`memory skip ${PROVIDER}: ${repoInfo.reason}`);
+    }
+    return { uploaded: 0, skippedUnchanged: 0, errors: 0, skippedReason: repoInfo.reason };
+  }
+
+  const memDirResult = await resolveClaudeMemoryDirectory(hookData, repoInfo, home);
+  if (memDirResult.status !== "ok") {
+    if (memDirResult.status === "ambiguous") {
+      logHookError(`memory skip ${PROVIDER}: ${memDirResult.reason}`);
+    }
+    return { uploaded: 0, skippedUnchanged: 0, errors: 0, skippedReason: memDirResult.reason };
+  }
+
+  const sourceId = computeSourceId(PROVIDER, memDirResult.dir, home);
+  return await syncMemoryCandidates({
+    provider: PROVIDER,
+    sourceId,
+    baseUrl,
+    apiKey,
+    home,
+    redactText,
+    log: logHookError,
+    uploadFn: options.uploadFn,
+    collectCandidates: () => {
+      const { files, skipped } = collectRegularMarkdownFiles(memDirResult.dir);
+      for (const item of skipped) {
+        logHookError(`memory skip ${PROVIDER} ${item.relativePath}: ${item.reason}`);
+      }
+      const candidates = [];
+      for (const file of files) {
+        const fm = parseMarkdownFrontmatter(file.content);
+        const rawOriginSessionId = String(fm.metadata.originSessionId || fm.fields.originSessionId || "").trim();
+        const originSessionId = isSafeSessionId(claudeSessionId(rawOriginSessionId)) ? rawOriginSessionId : "";
+        if (originSessionId) {
+          const originRepo = lookupClaudeOriginSessionRepo(originSessionId, memDirResult.dir, home);
+          if (originRepo) {
+            const conflict = originRepo.canonicalKey
+              ? originRepo.canonicalKey !== repoInfo.canonicalKey
+              : originRepo.repo.toLowerCase() !== repoInfo.repo.toLowerCase();
+            if (conflict) {
+              logHookError(`memory skip ${PROVIDER} ${file.relativePath}: origin_session_repo_conflict`);
+              continue;
+            }
+          }
+        }
+        const isIndex = file.relativePath === "MEMORY.md";
+        candidates.push({
+          repo: repoInfo.repo,
+          repoUrl: repoInfo.repoUrl,
+          relativePath: file.relativePath,
+          kind: isIndex ? "index" : "topic",
+          memoryType: String(fm.metadata.type || fm.fields.type || "").trim(),
+          title: String(fm.fields.name || "").trim(),
+          summary: String(fm.fields.description || "").trim(),
+          content: file.content,
+          originProviderThreadId: originSessionId ? jieliThreadId(originSessionId) : "",
+          sourceUpdatedAtMs: file.mtimeMs,
+        });
+      }
+      return candidates;
+    },
+  });
 }
 
 async function buildPayloadFromHook(hookData, baseUrl = null, imageUploader = null, options = {}) {
@@ -1085,13 +1324,16 @@ async function formatHttpError(response) {
   return `HTTP ${response.status}${suffix}`;
 }
 
-function writeSessionMapping(sessionId, baseUrl, providerThreadId = "") {
+function writeSessionMapping(sessionId, baseUrl, providerThreadId = "", repo = "", canonicalRepoKey = "") {
   const path = join(homeDir(), ".jieli", "claude-sessions.json");
   const mapping = readJson(path, {});
-  mapping[sessionId] = {
+  const entry = {
     provider_thread_id: providerThreadId || jieliThreadId(sessionId),
     base_url: baseUrl.replace(/\/+$/, ""),
   };
+  if (repo) entry.repo = repo;
+  if (canonicalRepoKey) entry.canonical_repo_key = canonicalRepoKey;
+  mapping[sessionId] = entry;
   writeJsonAtomic(path, mapping);
 }
 
@@ -1214,6 +1456,42 @@ function normalizeThreadId(threadId) {
 function quoteShell(value) {
   if (/^[A-Za-z0-9_/:=.,@%+-]+$/.test(value)) return value;
   return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+async function findMain(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Find Jieli threads and memories.");
+    return 0;
+  }
+  try {
+    const command = createCommandRuntime("find", args);
+    const opts = command.opts;
+    const payload = await fetchUnifiedFind(opts._.join(" "), command.baseUrl, command.apiKey, opts, fetchWithTimeout);
+    if ((opts.format || "markdown") === "json") console.log(JSON.stringify(payload, null, 2));
+    else process.stdout.write(formatUnifiedFindMarkdown(payload, command.baseUrl));
+    return 0;
+  } catch (error) {
+    console.error(`find failed: ${formatError(error)}`);
+    return 1;
+  }
+}
+
+async function readMain(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Read a Jieli thread or memory by URL or ID.");
+    return 0;
+  }
+  try {
+    const command = createCommandRuntime("read", args);
+    const opts = command.opts;
+    const target = opts._[0] || "";
+    const content = await fetchUnifiedRead(target, command.baseUrl, command.apiKey, opts, fetchWithTimeout);
+    process.stdout.write(limitOutput(content, intOpt(opts.startLine), intOpt(opts.endLine), intOpt(opts.maxChars, 12000)));
+    return 0;
+  } catch (error) {
+    console.error(`read failed: ${formatError(error)}`);
+    return 1;
+  }
 }
 
 async function readThreadMain(args) {
@@ -1461,8 +1739,11 @@ export {
   createCommandRuntime,
   fetchThreadExport,
   fetchThreads,
+  fetchUnifiedFind,
+  fetchUnifiedRead,
   formatError,
   formatThreadsMarkdown,
+  formatUnifiedFindMarkdown,
   isSecretFilePath,
   limitOutput,
   missingConfigVars,
@@ -1475,6 +1756,7 @@ export {
   releaseSyncLock,
   requiredEnv,
   summaryStatsForUpload,
+  syncClaudeProjectMemories,
   uploadAttachment,
   uploadAttachmentCached,
   uploadAttachmentData,

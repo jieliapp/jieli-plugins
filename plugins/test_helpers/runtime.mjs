@@ -32,11 +32,14 @@ export async function withEnv(values, fn) {
 export function createMockJieliServer(options = {}) {
   const state = {
     uploads: [],
+    memoryUploads: [],
     archives: [],
     archiveCompletions: 0,
     attachments: [],
     threadReads: [],
+    unifiedReads: [],
     searches: [],
+    unifiedFinds: [],
   };
   const server = createServer((request, response) => {
     let body = "";
@@ -88,6 +91,52 @@ export function createMockJieliServer(options = {}) {
         state.searches.push({ url, headers });
         response.writeHead(options.searchStatus || 200, { "content-type": "application/json" });
         response.end(JSON.stringify(options.searchResponse || { data: { threads: [] } }));
+        return;
+      }
+      if (request.method === "POST" && url.pathname === "/plugin/memories/upload") {
+        const parsedBody = body ? JSON.parse(body) : null;
+        state.memoryUploads.push({ body: parsedBody, headers, path: url.pathname });
+        const idx = state.memoryUploads.length;
+        const custom = typeof options.memoryUploadHandler === "function"
+          ? options.memoryUploadHandler(parsedBody, headers, idx)
+          : null;
+        if (custom) {
+          if (custom.destroySocket) {
+            request.socket.destroy();
+            return;
+          }
+          const finishMem = () => {
+            response.writeHead(custom.status || 200, { "content-type": "application/json" });
+            response.end(typeof custom.body === "string" ? custom.body : JSON.stringify(custom.body));
+          };
+          if (custom.delayMs) setTimeout(finishMem, custom.delayMs);
+          else finishMem();
+          return;
+        }
+        const memResp = options.memoryUploadResponse || {
+          success: true,
+          data: { public_id: `T-mem-${String(idx).padStart(4, "0")}`, url: `/memories/T-mem-${String(idx).padStart(4, "0")}`, created: true },
+        };
+        response.writeHead(options.memoryUploadStatus || 200, { "content-type": "application/json" });
+        response.end(typeof memResp === "string" ? memResp : JSON.stringify(memResp));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/plugin/find") {
+        state.unifiedFinds.push({ url, headers });
+        response.writeHead(options.unifiedFindStatus || 200, { "content-type": "application/json" });
+        response.end(JSON.stringify(options.unifiedFindResponse || { success: true, data: { items: [], total: 0, page: 1, page_size: 10, has_more: false } }));
+        return;
+      }
+      if (request.method === "GET" && url.pathname === "/plugin/read") {
+        state.unifiedReads.push({ url, headers });
+        const customRead = typeof options.unifiedReadHandler === "function" ? options.unifiedReadHandler(url, headers) : null;
+        if (customRead) {
+          response.writeHead(customRead.status || 200, { "content-type": customRead.contentType || "text/markdown; charset=utf-8" });
+          response.end(typeof customRead.body === "string" ? customRead.body : JSON.stringify(customRead.body));
+          return;
+        }
+        response.writeHead(options.unifiedReadStatus || 200, { "content-type": "text/markdown; charset=utf-8" });
+        response.end(options.unifiedReadBody || "# Resource\n\nBody\n");
         return;
       }
       response.writeHead(404, { "content-type": "text/plain" });

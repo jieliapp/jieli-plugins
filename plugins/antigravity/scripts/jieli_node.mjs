@@ -19,6 +19,11 @@ import { runBlame } from "./git_blame.mjs";
 import { collectGitEvidence } from "./git_provenance.mjs";
 import { injectTrailer } from "./shell_commands.mjs";
 import { captureSummaryStatsBaseline, summaryStatsForUpload } from "./summary_stats.mjs";
+import {
+  fetchUnifiedFind,
+  fetchUnifiedRead,
+  formatUnifiedFindMarkdown,
+} from "./unified_cli.mjs";
 
 const PROVIDER = "antigravity";
 const DEFAULT_BASE_URL = "https://jieli.app";
@@ -39,6 +44,8 @@ const CONFIG_BASE_URL_ENV_NAMES = ["JIELI_BASE_URL"];
 const CONFIG_API_KEY_ENV_NAMES = ["JIELI_API_KEY"];
 const HELPER_COMMANDS = {
   blame: { booleanOptions: [], needsApiKey: true },
+  find: { booleanOptions: [], needsApiKey: true },
+  read: { booleanOptions: ["truncate-tool-results"], needsApiKey: true },
   "read-thread": { booleanOptions: ["truncate-tool-results"], needsApiKey: true },
   "find-threads": { booleanOptions: [], needsApiKey: true },
   "handoff-info": { booleanOptions: [], needsApiKey: false },
@@ -56,7 +63,7 @@ const scriptDir = dirname(fileURLToPath(import.meta.url));
 const syncScriptPath = join(scriptDir, "sync.mjs");
 
 function usage() {
-  console.error("Usage: jieli_node.mjs <sync|commit-trailer|read-thread|find-threads|handoff-info|blame> [args...]");
+  console.error("Usage: jieli_node.mjs <sync|commit-trailer|find|read|read-thread|find-threads|handoff-info|blame> [args...]");
 }
 
 export async function main(forcedCommand = "") {
@@ -66,6 +73,8 @@ export async function main(forcedCommand = "") {
   try {
     if (command === "sync") return await syncMain(args);
     if (command === "commit-trailer") return commitTrailerMain(args);
+    if (command === "find") return await findMain(args);
+    if (command === "read") return await readMain(args);
     if (command === "read-thread") return await readThreadMain(args);
     if (command === "blame") return await runBlame(createCommandRuntime("blame", args));
     if (command === "find-threads") return await findThreadsMain(args);
@@ -1170,6 +1179,42 @@ function quoteShell(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
+async function findMain(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Find Jieli threads and memories.");
+    return 0;
+  }
+  try {
+    const command = createCommandRuntime("find", args);
+    const opts = command.opts;
+    const payload = await fetchUnifiedFind(opts._.join(" "), command.baseUrl, command.apiKey, opts, fetchWithTimeout);
+    if ((opts.format || "markdown") === "json") console.log(JSON.stringify(payload, null, 2));
+    else process.stdout.write(formatUnifiedFindMarkdown(payload, command.baseUrl));
+    return 0;
+  } catch (error) {
+    console.error(`find failed: ${formatError(error)}`);
+    return 1;
+  }
+}
+
+async function readMain(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Read a Jieli thread or memory by URL or ID.");
+    return 0;
+  }
+  try {
+    const command = createCommandRuntime("read", args);
+    const opts = command.opts;
+    const target = opts._[0] || "";
+    const content = await fetchUnifiedRead(target, command.baseUrl, command.apiKey, opts, fetchWithTimeout);
+    process.stdout.write(limitOutput(content, intOpt(opts.startLine), intOpt(opts.endLine), intOpt(opts.maxChars, 12000)));
+    return 0;
+  } catch (error) {
+    console.error(`read failed: ${formatError(error)}`);
+    return 1;
+  }
+}
+
 async function readThreadMain(args) {
   if (args.includes("--help") || args.includes("-h")) {
     console.log("Read a Jieli thread export.");
@@ -1415,7 +1460,10 @@ export {
   extractUserRequestText,
   fetchThreadExport,
   fetchThreads,
+  fetchUnifiedFind,
+  fetchUnifiedRead,
   formatThreadsMarkdown,
+  formatUnifiedFindMarkdown,
   injectTrailer,
   isHandoffHelperCommand,
   isSecretFilePath,

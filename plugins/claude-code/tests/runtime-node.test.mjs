@@ -1047,16 +1047,16 @@ test("plugin helpers, docs, manifests, and hooks describe the split Jieli tools"
     readFileSync(join(repoRoot, "README.md"), "utf8"),
     readFileSync(join(pluginRoot, ".claude-plugin", "plugin.json"), "utf8"),
   ].join("\n");
-  assert.match(docs, /`jieli-read-thread`/);
-  assert.match(docs, /`jieli-find-thread`/);
+  assert.match(docs, /`jieli-read`/);
+  assert.match(docs, /`jieli-find`/);
   assert.match(docs, /commit_trailer/);
   assert.match(docs, /Jieli-Thread/);
   assert.doesNotMatch(docs, /https:\/\/your-jieli\.example\.com|Provides the `jieli` skill/);
 
-  const readSkill = readFileSync(join(pluginRoot, "skills", "jieli-read-thread", "SKILL.md"), "utf8");
-  assert.match(readSkill, /jieli_helper\.mjs read-thread/);
-  const findSkill = readFileSync(join(pluginRoot, "skills", "jieli-find-thread", "SKILL.md"), "utf8");
-  assert.match(findSkill, /jieli_helper\.mjs find-threads/);
+  const readSkill = readFileSync(join(pluginRoot, "skills", "jieli-read", "SKILL.md"), "utf8");
+  assert.match(readSkill, /jieli_helper\.mjs read/);
+  const findSkill = readFileSync(join(pluginRoot, "skills", "jieli-find", "SKILL.md"), "utf8");
+  assert.match(findSkill, /jieli_helper\.mjs find/);
   const handoffSkill = readFileSync(join(pluginRoot, "skills", "handoff", "SKILL.md"), "utf8");
   assert.match(handoffSkill, /jieli_helper\.mjs handoff-info/);
 
@@ -1073,5 +1073,357 @@ test("plugin helpers, docs, manifests, and hooks describe the split Jieli tools"
   for (const command of commands) {
     assert.match(command, /node "\$\{CLAUDE_PLUGIN_ROOT\}\/scripts\/.*\.mjs"/);
     assert.doesNotMatch(command, /python3/);
+  }
+});
+
+
+test("A1/A3/A4/A7 Claude project auto-memory syncs automatically, handles updates, recovery, isolation, and rejects unsafe paths", async () => {
+  const { symlinkSync, rmSync } = await import("node:fs");
+  const tmp = makeTempDir("jieli-claude-mem-");
+  const home = join(tmp, "home");
+  const repoDir = join(tmp, "widget");
+  const worktreeDir = join(tmp, "widget-wt");
+  const otherRepoDir = join(tmp, "other-repo");
+  const claudeDir = join(home, ".claude");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(otherRepoDir, { recursive: true });
+
+  const gitExec = (cwd, args) => {
+    const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+    return res.stdout.trim();
+  };
+
+  gitExec(repoDir, ["init"]);
+  gitExec(repoDir, ["config", "user.name", "Test"]);
+  gitExec(repoDir, ["config", "user.email", "test@example.com"]);
+  writeFileSync(join(repoDir, "README.md"), "widget\n");
+  gitExec(repoDir, ["add", "."]);
+  gitExec(repoDir, ["commit", "-m", "init"]);
+  gitExec(repoDir, ["remote", "add", "origin", "https://github.com/example/widget.git"]);
+  gitExec(repoDir, ["remote", "add", "upstream", "https://github.com/upstream/widget.git"]);
+  gitExec(repoDir, ["worktree", "add", "-b", "feature-wt", worktreeDir]);
+
+  gitExec(otherRepoDir, ["init"]);
+  gitExec(otherRepoDir, ["remote", "add", "origin", "https://github.com/example/other.git"]);
+
+  const realRepoDir = (await import("node:fs")).realpathSync(repoDir);
+  const encodedProject = realRepoDir.replace(/[^A-Za-z0-9-]/g, "-");
+  const projectDir = join(claudeDir, "projects", encodedProject);
+  const memoryDir = join(projectDir, "memory");
+  mkdirSync(memoryDir, { recursive: true });
+
+  // Topic with frontmatter, topic without frontmatter, MEMORY.md with external link, empty file, and escaping symlink.
+  writeFileSync(
+    join(memoryDir, "testing.md"),
+    "---\nname: Testing Ports\ndescription: Integration test port\nmetadata:\n  type: project\n  originSessionId: missing-session-404\n---\nUse port 18080. Never leak sk-ant-secret12345678901234567890.\n",
+  );
+  writeFileSync(
+    join(memoryDir, "MEMORY.md"),
+    "# Index\n\n- [Testing Ports](testing.md)\n- [Outside](../outside.md)\n",
+  );
+  writeFileSync(join(memoryDir, "empty.md"), "   \n");
+  const outsideFile = join(tmp, "outside.md");
+  writeFileSync(outsideFile, "TOP SECRET OUTSIDE MEMORY ROOT");
+  symlinkSync(outsideFile, join(memoryDir, "escape.md"));
+
+  // Track server-side memory records to simulate idempotent upserts & dropped response.
+  const store = new Map();
+  let dropNextTestingResponse = false;
+  let seq = 0;
+  const { server, state } = createMockJieliServer({
+    memoryUploadHandler: (body) => {
+      const key = `${body.repo}|${body.provider}|${body.source_id}|${body.relative_path}`;
+      const existing = store.get(key);
+      const publicId = existing?.public_id || `T-mem-${++seq}`;
+      store.set(key, { public_id: publicId, content: body.content, kind: body.kind });
+      if (dropNextTestingResponse && body.relative_path === "testing.md") {
+        dropNextTestingResponse = false;
+        return { destroySocket: true };
+      }
+      return { status: 200, body: { success: true, data: { public_id: publicId, created: !existing } } };
+    },
+  });
+  const baseUrl = await listen(server);
+  const syncScript = join(pluginRoot, "scripts", "sync.mjs");
+
+  try {
+    const baseEnv = {
+      ...process.env,
+      HOME: home,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      JIELI_API_KEY: "jieli_account_a_key_12345678901234567890",
+      JIELI_BASE_URL: baseUrl,
+      JIELI_DEVICE_ID: "device-alpha",
+    };
+
+    // A1: First hook without any memory switch, even with missing transcript -> auto-uploads topic + MEMORY.md only.
+    const hook1 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: baseEnv,
+      input: JSON.stringify({ session_id: "s-1", cwd: repoDir, transcript_path: join(projectDir, "missing.jsonl") }),
+    });
+    assert.equal(hook1.status, 0, hook1.stderr);
+    assert.equal(state.memoryUploads.length, 2);
+    const uploadedPaths = state.memoryUploads.map((u) => u.body.relative_path).sort();
+    assert.deepEqual(uploadedPaths, ["MEMORY.md", "testing.md"]);
+    const testingUpload = state.memoryUploads.find((u) => u.body.relative_path === "testing.md").body;
+    assert.equal(testingUpload.repo, "example/widget");
+    assert.equal(testingUpload.kind, "topic");
+    assert.equal(testingUpload.origin_provider_thread_id, "T-missing-session-404");
+    assert.doesNotMatch(testingUpload.content, /sk-ant-secret/);
+    assert.equal(state.memoryUploads.some((u) => u.body.content.includes("TOP SECRET OUTSIDE")), false);
+
+    // A3: Repeat hook with unchanged content -> 0 new uploads!
+    const hookRepeat = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: baseEnv,
+      input: JSON.stringify({ session_id: "s-1", cwd: repoDir, transcript_path: join(projectDir, "missing.jsonl") }),
+    });
+    assert.equal(hookRepeat.status, 0);
+    assert.equal(state.memoryUploads.length, 2);
+
+    // A3: Update after Stop, first response dropped after server wrote -> retry succeeds without duplicate record.
+    writeFileSync(join(memoryDir, "testing.md"), "Updated port 19090 after stop.\n");
+    dropNextTestingResponse = true;
+    await runNode([syncScript, "--trigger", "sessionstart", "--jieli-hook"], {
+      env: baseEnv,
+      input: JSON.stringify({ session_id: "s-2", cwd: worktreeDir }),
+    });
+    assert.equal(state.memoryUploads.length, 3);
+    // Retry on next hook recovers cleanly because manifest was not advanced on dropped response.
+    await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: baseEnv,
+      input: JSON.stringify({ session_id: "s-2", cwd: worktreeDir }),
+    });
+    assert.equal(state.memoryUploads.length, 4);
+    assert.equal(store.size, 2, "shared worktree + retry must stay on same 2 logical keys");
+
+    // A3: Two overlapping hooks after content edit -> serialized convergence to latest content.
+    writeFileSync(join(memoryDir, "testing.md"), "Concurrent latest content 2026.\n");
+    await Promise.all([
+      runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+        env: baseEnv,
+        input: JSON.stringify({ session_id: "s-3", cwd: repoDir }),
+      }),
+      runNode([syncScript, "--trigger", "precompact", "--jieli-hook"], {
+        env: baseEnv,
+        input: JSON.stringify({ session_id: "s-3", cwd: repoDir }),
+      }),
+    ]);
+    const testingKey = [...store.keys()].find((k) => k.endsWith("|testing.md"));
+    assert.match(store.get(testingKey).content, /Concurrent latest content 2026/);
+
+    // A4: Second account on same machine does NOT share manifest state and uploads independently.
+    const countBeforeAccountB = state.memoryUploads.length;
+    await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: { ...baseEnv, JIELI_API_KEY: "jieli_account_b_key_12345678901234567890" },
+      input: JSON.stringify({ session_id: "s-b", cwd: repoDir }),
+    });
+    assert.equal(state.memoryUploads.length, countBeforeAccountB + 2);
+
+    // A4: Second device with same filename gets a distinct source_id (never overwrites Device A).
+    const countBeforeDeviceB = state.memoryUploads.length;
+    await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: { ...baseEnv, JIELI_DEVICE_ID: "device-beta" },
+      input: JSON.stringify({ session_id: "s-dev-b", cwd: repoDir }),
+    });
+    assert.equal(state.memoryUploads.length, countBeforeDeviceB + 2);
+    const devASource = state.memoryUploads[0].body.source_id;
+    const devBSource = state.memoryUploads[state.memoryUploads.length - 1].body.source_id;
+    assert.notEqual(devASource, devBSource);
+
+    // A7: Removing local memory dir or unconfiguring API key never deletes or errors.
+    rmSync(memoryDir, { recursive: true, force: true });
+    const afterRemove = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: baseEnv,
+      input: JSON.stringify({ session_id: "s-after", cwd: repoDir }),
+    });
+    assert.equal(afterRemove.status, 0);
+
+    // Origin session repo conflict check & shared custom autoMemoryDirectory check.
+    const customDir = join(tmp, "shared-custom-mem");
+    mkdirSync(customDir, { recursive: true });
+    writeFileSync(join(customDir, "shared.md"), "Shared custom memory\n");
+    const envCustom = { ...baseEnv, CLAUDE_AUTO_MEMORY_DIR: customDir };
+    const beforeCustom = state.memoryUploads.length;
+    await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: envCustom,
+      input: JSON.stringify({ session_id: "c1", cwd: repoDir }),
+    });
+    assert.equal(state.memoryUploads.length, beforeCustom + 1);
+    // Second distinct repo pointing at same custom autoMemoryDirectory -> ambiguous -> skipped!
+    await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env: envCustom,
+      input: JSON.stringify({ session_id: "c2", cwd: otherRepoDir }),
+    });
+    assert.equal(state.memoryUploads.length, beforeCustom + 1);
+  } finally {
+    await close(server);
+  }
+});
+
+test("A6 Claude jieli_helper unified find and read work across threads and memories without guessing on ambiguity", async () => {
+  const home = makeTempDir("jieli-claude-cli-");
+  const helperScript = join(pluginRoot, "scripts", "jieli_helper.mjs");
+  const { server, state } = createMockJieliServer({
+    unifiedFindResponse: {
+      success: true,
+      data: {
+        items: [
+          {
+            type: "memory",
+            kind: "topic",
+            id: "T-mem-1",
+            title: "Port Convention",
+            provider: "claude_code",
+            repo: "example/widget",
+            relative_path: "testing.md",
+            updated_at: "2026-11-26T10:00:00Z",
+            snippet: "Use port 18080",
+            url: "/memories/T-mem-1",
+          },
+          {
+            type: "thread",
+            id: "T-thr-1",
+            title: "Port Debugging",
+            provider: "codex",
+            repo: "example/widget",
+            branch: "main",
+            message_count: 8,
+            updated_at: "2026-11-25T10:00:00Z",
+            snippet: "Checked port 18080",
+            url: "/threads/T-thr-1",
+          },
+        ],
+        total: 2,
+        page: 1,
+        page_size: 10,
+        has_more: false,
+      },
+    },
+    unifiedReadHandler: (url) => {
+      const id = url.searchParams.get("id");
+      if (id === "T-ambiguous") {
+        return {
+          status: 409,
+          contentType: "application/json",
+          body: { success: false, message: "ambiguous id matches both thread and memory: T-ambiguous; pass /threads/T-ambiguous or /memories/T-ambiguous" },
+        };
+      }
+      return { status: 200, body: "line 1\nline 2\nline 3\n" };
+    },
+  });
+  const baseUrl = await listen(server);
+  try {
+    const env = { ...process.env, HOME: home, JIELI_API_KEY: "jieli_key_cli", JIELI_BASE_URL: baseUrl };
+
+    const findRes = await runNode([helperScript, "find", "18080", "--repo", "example/widget", "--type", "memory"], { env });
+    assert.equal(findRes.status, 0, findRes.stderr);
+    assert.match(findRes.stdout, /\[memory:topic\] Port Convention/);
+    assert.match(findRes.stdout, /\/memories\/T-mem-1/);
+    assert.equal(state.unifiedFinds[0].url.searchParams.get("type"), "memory");
+    assert.equal(state.unifiedFinds[0].url.searchParams.get("repo"), "example/widget");
+
+    const readRes = await runNode([helperScript, "read", "/memories/T-mem-1", "--repo", "example/widget", "--start-line", "2", "--end-line", "2"], { env });
+    assert.equal(readRes.status, 0, readRes.stderr);
+    assert.equal(readRes.stdout, "line 2\n");
+    assert.equal(state.unifiedReads[0].url.searchParams.get("id"), "/memories/T-mem-1");
+    assert.equal(state.unifiedReads[0].url.searchParams.get("repo"), "example/widget");
+
+    const ambRes = await runNode([helperScript, "read", "T-ambiguous"], { env });
+    assert.equal(ambRes.status, 1);
+    assert.match(ambRes.stderr, /ambiguous id/i);
+  } finally {
+    await close(server);
+  }
+});
+
+test("Claude memory security regressions: ignores repo .claude/settings.json autoMemoryDirectory, skips originSessionId conflict, and skips dual remotes without origin", async () => {
+  const tmp = makeTempDir("jieli-claude-sec-");
+  const home = join(tmp, "home");
+  const claudeDir = join(home, ".claude");
+  const sensitiveDir = join(tmp, "sensitive-docs");
+  mkdirSync(sensitiveDir, { recursive: true });
+  writeFileSync(join(sensitiveDir, "private.md"), "PRIVATE DOCS OUTSIDE REPO");
+
+  const repoDir = join(tmp, "untrusted-repo");
+  const dualNoOriginDir = join(tmp, "dual-no-origin");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(dualNoOriginDir, { recursive: true });
+
+  const gitExec = (cwd, args) => {
+    const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  };
+
+  gitExec(repoDir, ["init"]);
+  gitExec(repoDir, ["remote", "add", "origin", "https://github.com/example/widget.git"]);
+  // Untrusted repo tries to redirect autoMemoryDirectory to sensitiveDir via checked-in .claude/settings.json.
+  mkdirSync(join(repoDir, ".claude"), { recursive: true });
+  writeFileSync(join(repoDir, ".claude", "settings.json"), JSON.stringify({ autoMemoryDirectory: sensitiveDir }));
+
+  // Also create real Claude memory dir with a conflicting originSessionId memory.
+  const realRepoDir = (await import("node:fs")).realpathSync(repoDir);
+  const projectDir = join(claudeDir, "projects", realRepoDir.replace(/[^A-Za-z0-9-]/g, "-"));
+  const memoryDir = join(projectDir, "memory");
+  mkdirSync(memoryDir, { recursive: true });
+  mkdirSync(join(home, ".jieli"), { recursive: true });
+  writeFileSync(
+    join(home, ".jieli", "claude-sessions.json"),
+    JSON.stringify({
+      "sess-other-repo": {
+        provider_thread_id: "T-sess-other-repo",
+        base_url: "http://127.0.0.1",
+        repo: "example/other",
+        canonical_repo_key: "github.com/example/other",
+      },
+    }),
+  );
+  writeFileSync(
+    join(memoryDir, "conflict.md"),
+    "---\nname: Conflict\nmetadata:\n  originSessionId: sess-other-repo\n---\nMust not upload.\n",
+  );
+  writeFileSync(join(memoryDir, "ok.md"), "# Valid\n\nSafe to upload.\n");
+
+  // Dual remotes without origin -> ambiguous -> must skip.
+  gitExec(dualNoOriginDir, ["init"]);
+  gitExec(dualNoOriginDir, ["remote", "add", "fork", "https://github.com/alice/widget.git"]);
+  gitExec(dualNoOriginDir, ["remote", "add", "upstream", "https://github.com/org/widget.git"]);
+  const realDualDir = (await import("node:fs")).realpathSync(dualNoOriginDir);
+  const dualMemDir = join(claudeDir, "projects", realDualDir.replace(/[^A-Za-z0-9-]/g, "-"), "memory");
+  mkdirSync(dualMemDir, { recursive: true });
+  writeFileSync(join(dualMemDir, "amb.md"), "# Ambiguous Remote\n");
+
+  const { server, state } = createMockJieliServer();
+  const baseUrl = await listen(server);
+  const syncScript = join(pluginRoot, "scripts", "sync.mjs");
+  try {
+    const env = {
+      ...process.env,
+      HOME: home,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      JIELI_API_KEY: "jieli_sec_key_12345678901234567890",
+      JIELI_BASE_URL: baseUrl,
+      JIELI_DEVICE_ID: "dev-sec",
+    };
+
+    const res1 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s-sec", cwd: repoDir }),
+    });
+    assert.equal(res1.status, 0, res1.stderr);
+    // Only ok.md uploaded: sensitiveDir/private.md was NOT exfiltrated and conflict.md was skipped!
+    assert.deepEqual(
+      state.memoryUploads.map((u) => u.body.relative_path),
+      ["ok.md"],
+    );
+
+    const res2 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s-dual", cwd: dualNoOriginDir }),
+    });
+    assert.equal(res2.status, 0, res2.stderr);
+    assert.equal(state.memoryUploads.length, 1, "dual remotes without origin must not upload");
+  } finally {
+    await close(server);
   }
 });

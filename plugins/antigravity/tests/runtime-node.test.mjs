@@ -697,3 +697,103 @@ test("jieli_helper read-thread and find-threads work against Jieli API", async (
     await close(server);
   }
 });
+
+
+test("A6/A7 Antigravity supports unified find/read for threads and memories and never uploads brain artifacts as memory", async () => {
+  const home = makeTempDir("jieli-agy-mem-");
+  const brainDir = join(home, ".gemini", "antigravity-cli", "brain", "conv-1");
+  mkdirSync(brainDir, { recursive: true });
+  writeFileSync(join(brainDir, "implementation_plan.md"), "# Internal Session Artifact\nDo not upload as memory.\n");
+  const transcript = join(brainDir, "transcript_full.jsonl");
+  writeJsonl(transcript, [
+    {
+      step_index: 0,
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      status: "DONE",
+      created_at: "2026-11-26T10:00:00Z",
+      content: "<USER_REQUEST>\nCheck agy sync\n</USER_REQUEST>",
+    },
+    {
+      step_index: 1,
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      status: "DONE",
+      created_at: "2026-11-26T10:00:01Z",
+      content: "Checked.",
+    },
+  ]);
+
+  const helperScript = join(pluginRoot, "scripts", "jieli_helper.mjs");
+  const syncScript = join(pluginRoot, "scripts", "sync.mjs");
+  const { server, state } = createMockJieliServer({
+    unifiedFindResponse: {
+      success: true,
+      data: {
+        items: [
+          {
+            type: "memory",
+            kind: "topic",
+            id: "T-shared-mem-9",
+            title: "Claude Project Rule",
+            provider: "claude_code",
+            repo: "example/widget",
+            relative_path: "testing.md",
+            updated_at: "2026-11-26T10:00:00Z",
+            snippet: "Use port 18080",
+            url: "/memories/T-shared-mem-9",
+          },
+        ],
+        total: 1,
+        page: 1,
+        page_size: 10,
+        has_more: false,
+      },
+    },
+    unifiedReadHandler: (url) => {
+      if (url.searchParams.get("id") === "T-clash") {
+        return {
+          status: 409,
+          contentType: "application/json",
+          body: { success: false, message: "ambiguous id matches both thread and memory" },
+        };
+      }
+      return { status: 200, body: "# Claude Project Rule\n\nUse port 18080.\n" };
+    },
+  });
+  const baseUrl = await listen(server);
+  try {
+    const env = { ...process.env, HOME: home, JIELI_API_KEY: "jieli_agy_key", JIELI_BASE_URL: baseUrl };
+
+    // A7: Triggering agy sync hooks uploads only the thread, NEVER brain/ memories.
+    const stopRes = await runNode([syncScript, "--trigger", "stop", "--sync-inline", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ conversationId: "conv-1", transcriptPath: transcript, cwd: home }),
+    });
+    assert.equal(stopRes.status, 0, stopRes.stderr);
+    assert.equal(state.uploads.length, 1);
+    assert.equal(state.memoryUploads.length, 0);
+
+    // A6: agy helper can find and read server memories and threads, and surfaces ambiguity cleanly.
+    const findRes = await runNode([helperScript, "find", "18080", "--repo", "example/widget", "--type", "memory"], { env });
+    assert.equal(findRes.status, 0, findRes.stderr);
+    assert.match(findRes.stdout, /\[memory:topic\] Claude Project Rule/);
+    assert.match(findRes.stdout, /\/memories\/T-shared-mem-9/);
+
+    const readRes = await runNode([helperScript, "read", "/memories/T-shared-mem-9", "--repo", "example/widget"], { env });
+    assert.equal(readRes.status, 0, readRes.stderr);
+    assert.match(readRes.stdout, /Use port 18080/);
+
+    const ambRes = await runNode([helperScript, "read", "T-clash"], { env });
+    assert.equal(ambRes.status, 1);
+    assert.match(ambRes.stderr, /ambiguous id/i);
+
+    // Skills are renamed to jieli-find and jieli-read.
+    const findSkill = readFileSync(join(pluginRoot, "skills", "jieli-find", "SKILL.md"), "utf8");
+    const readSkill = readFileSync(join(pluginRoot, "skills", "jieli-read", "SKILL.md"), "utf8");
+    assert.match(findSkill, /jieli_helper\.mjs find/);
+    assert.match(readSkill, /jieli_helper\.mjs read/);
+  } finally {
+    await close(server);
+  }
+});

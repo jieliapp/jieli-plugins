@@ -1,16 +1,16 @@
 ---
-name: jieli-find-thread
-description: "Search prior Jieli threads by keywords, repo, file, topic, or other clues, then optionally read a matching thread."
+name: jieli-find
+description: "Search prior Jieli threads and synced project memories by keywords, repo, file, topic, or type, then optionally read a matching item."
 ---
 
 # Jieli Find
 
 ## Environment
 
-Resolve `../../scripts/jieli_helper.mjs` relative to this `SKILL.md` file and run it directly for thread search:
+Resolve `../../scripts/jieli_helper.mjs` relative to this `SKILL.md` file and run it directly:
 
 ```bash
-node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find-threads ...
+node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find ...
 ```
 
 Do not depend on plugin `bin/` commands being on `PATH`; agent app shells may not include the plugin `bin/` directory. Do not duplicate raw `curl` calls unless you are diagnosing the helper, and do not enumerate installed helpers or choose wrapper files in this skill.
@@ -20,28 +20,30 @@ If the API key is missing, ask the user to configure the plugin, export `JIELI_A
 ## Search Procedure
 
 1. Build the shortest useful search query from the user's clue. Keep file paths, repo names, branch names, error text, or topic words intact.
-2. Search all providers by default:
+2. Search both threads and memories across all providers by default:
 
 ```bash
-node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find-threads "<query>" --page-size 10 --sort updated
+node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find "<query>" --page-size 10
 ```
 
-3. Do not infer `--provider` from the current agent. Pass it only when the user explicitly asks for one:
+3. Narrow by resource type only when requested (`thread` or `memory`):
 
 ```bash
-node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find-threads "<query>" --provider codex --page-size 10 --sort updated
-node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find-threads "<query>" --provider claude_code --page-size 10 --sort updated
+node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find "<query>" --repo "<repo>" --type memory
+node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find "<query>" --repo "<repo>" --type thread
 ```
 
-4. Add optional filters only when explicit or strongly implied:
+4. Do not infer `--provider` from the current agent. Pass it only when the user explicitly asks for one:
 
 ```bash
-node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find-threads "<query>" --repo "<repo>" --label "<label>" --page-size 10 --page 2 --sort updated
+node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find "<query>" --provider codex --page-size 10
+node <resolved-skill-dir>/../../scripts/jieli_helper.mjs find "<query>" --provider claude_code --page-size 10
 ```
 
-5. Return a compact ranked list using the helper's `thread_id`/`provider_thread_id` and `read_url`.
-6. If one result clearly answers the request, read that thread before answering. Otherwise ask which result to inspect.
-7. If the helper fails, report the non-secret error message.
+5. Add optional filters (`--repo`, `--label`, `--page`) only when explicit or strongly implied.
+6. Return a compact ranked list showing resource type (`thread` or `memory`), title, repo, provider, matched snippet, and `read_url`.
+7. If one result clearly answers the request, read it via `jieli-read` before answering. Otherwise ask which result to inspect.
+8. If the helper fails, report the non-secret error message.
 
 ## Output
 

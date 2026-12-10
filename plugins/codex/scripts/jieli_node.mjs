@@ -23,6 +23,19 @@ import { captureSummaryStatsBaseline, summaryStatsForUpload } from "./summary_st
 
 import { collectGitEvidence } from "./git_provenance.mjs";
 import { injectTrailer } from "./shell_commands.mjs";
+import {
+  collectRegularMarkdownFiles,
+  computeSourceId,
+  normalizeRepoFromUrl,
+  parseCodexRolloutSummary,
+  resolveGitRepoIdentity,
+  syncMemoryCandidates,
+} from "./memory_common.mjs";
+import {
+  fetchUnifiedFind,
+  fetchUnifiedRead,
+  formatUnifiedFindMarkdown,
+} from "./unified_cli.mjs";
 
 const PROVIDER = "codex";
 const DEFAULT_BASE_URL = "https://jieli.app";
@@ -53,7 +66,9 @@ const SHELL_TOOL_NAMES = new Set([
 const CONFIG_BASE_URL_ENV_NAMES = ["JIELI_BASE_URL"];
 const CONFIG_API_KEY_ENV_NAMES = ["JIELI_API_KEY"];
 const HELPER_COMMANDS = {
- "blame": { booleanOptions: [], needsApiKey: true },
+  blame: { booleanOptions: [], needsApiKey: true },
+  find: { booleanOptions: [], needsApiKey: true },
+  read: { booleanOptions: ["truncate-tool-results"], needsApiKey: true },
   "read-thread": { booleanOptions: ["truncate-tool-results"], needsApiKey: true },
   "find-threads": { booleanOptions: [], needsApiKey: true },
   "handoff-info": { booleanOptions: [], needsApiKey: false },
@@ -84,7 +99,7 @@ const SUPPORTED_IMAGE_MEDIA_TYPES = new Map([
 const pluginRoot = process.env.PLUGIN_ROOT || join(dirname(fileURLToPath(import.meta.url)), "..");
 
 function usage() {
-  console.error("Usage: jieli_node.mjs <sync|archive-sync|commit-trailer|read-thread|find-threads|handoff-info> [args...]");
+  console.error("Usage: jieli_node.mjs <sync|archive-sync|commit-trailer|find|read|read-thread|find-threads|handoff-info> [args...]");
 }
 
 export async function main(forcedCommand = "") {
@@ -95,6 +110,8 @@ export async function main(forcedCommand = "") {
     if (command === "sync") return await syncMain(args);
     if (command === "archive-sync") return await archiveSyncMain(args);
     if (command === "commit-trailer") return commitTrailerMain(args);
+    if (command === "find") return await findMain(args);
+    if (command === "read") return await readMain(args);
     if (command === "read-thread") return await readThreadMain(args);
     if (command === "blame") return await runBlame(createCommandRuntime("blame", args));
     if (command === "find-threads") return await findThreadsMain(args);
@@ -418,6 +435,9 @@ function loadHookStdin() {
 async function syncMain(args) {
   const opts = parseArgs(args, { boolean: new Set(["jieli-hook"]) });
   let hookData = {};
+  let baseUrl = "";
+  let apiKey = "";
+  let configured = false;
   try {
     hookData = loadHookStdin();
     hookData.trigger = opts.trigger || "";
@@ -429,36 +449,159 @@ async function syncMain(args) {
       if (Object.keys(response).length) console.log(JSON.stringify(response));
       throw new Error(missing.join(", "));
     }
+    baseUrl = (optionalEnv("JIELI_BASE_URL") || DEFAULT_BASE_URL).replace(/\/+$/, "");
+    apiKey = requiredEnv("JIELI_API_KEY");
+    configured = true;
+
     const sessionId = hookData.session_id || "";
     const lock = acquireSyncLock(sessionId);
-    if (!lock.acquired) return 0;
-    try {
-      const transcriptPath = typeof hookData.transcript_path === "string" ? hookData.transcript_path : "";
-      if (transcriptPath && !existsSync(transcriptPath)) return 0;
-      if (TRANSCRIPT_FLUSH_TRIGGERS.has(String(opts.trigger || "").toLowerCase()) && transcriptPath) {
-        await waitForTranscriptFlush(transcriptPath);
+    if (lock.acquired) {
+      try {
+        const transcriptPath = typeof hookData.transcript_path === "string" ? hookData.transcript_path : "";
+        if (!transcriptPath || existsSync(transcriptPath)) {
+          if (TRANSCRIPT_FLUSH_TRIGGERS.has(String(opts.trigger || "").toLowerCase()) && transcriptPath) {
+            await waitForTranscriptFlush(transcriptPath);
+          }
+          const payload = await buildPayloadFromHook(
+            hookData,
+            baseUrl,
+            (path) => uploadAttachmentCached(path, baseUrl, apiKey),
+            (data, mediaType) => uploadAttachmentData(data, mediaType, baseUrl, apiKey),
+          );
+          await uploadPayload(payload, baseUrl, apiKey);
+          const providerThreadId = payload.thread.id;
+          const parsedRepo = normalizeRepoFromUrl(payload.repo_url);
+          writeSessionMapping(codexSessionId(providerThreadId), baseUrl, providerThreadId, transcriptPath, parsedRepo?.repo || "", payload.thread.cwd || "", parsedRepo?.canonicalKey || "");
+          startArchiveSyncWorker();
+        }
+      } finally {
+        releaseSyncLock(lock);
       }
-      const baseUrl = (optionalEnv("JIELI_BASE_URL") || DEFAULT_BASE_URL).replace(/\/+$/, "");
-      const apiKey = requiredEnv("JIELI_API_KEY");
-      const payload = await buildPayloadFromHook(
-        hookData,
-        baseUrl,
-        (path) => uploadAttachmentCached(path, baseUrl, apiKey),
-        (data, mediaType) => uploadAttachmentData(data, mediaType, baseUrl, apiKey),
-      );
-      await uploadPayload(payload, baseUrl, apiKey);
-      const providerThreadId = payload.thread.id;
-      writeSessionMapping(codexSessionId(providerThreadId), baseUrl, providerThreadId, transcriptPath);
-      startArchiveSyncWorker();
-    } finally {
-      releaseSyncLock(lock);
     }
   } catch (error) {
     const response = buildQuotaExceededHookResponse(opts.trigger || "", error, hookData.session_id || "");
     if (Object.keys(response).length) console.log(JSON.stringify(response));
     logHookError(`sync ${opts.trigger || ""}: ${formatError(error)}`);
   }
+
+  if (configured) {
+    try {
+      await syncCodexRolloutSummaries(hookData, baseUrl, apiKey);
+    } catch (error) {
+      logHookError(`memory sync ${opts.trigger || ""}: ${formatError(error)}`);
+    }
+  }
   return 0;
+}
+
+function lookupCodexSessionRepo(threadId, sessionMapping) {
+  const cleanId = codexSessionId(threadId);
+  if (!cleanId) return null;
+  const entry = sessionMapping[cleanId] || sessionMapping[threadId];
+  if (!entry || typeof entry !== "object") return null;
+  const canonicalKey = typeof entry.canonical_repo_key === "string" ? entry.canonical_repo_key.trim().toLowerCase() : "";
+  const repo = typeof entry.repo === "string" ? entry.repo.trim() : "";
+  if (canonicalKey || repo) return { canonicalKey, repo };
+  if (typeof entry.cwd === "string" && entry.cwd.trim()) {
+    const resolved = resolveGitRepoIdentity(entry.cwd.trim());
+    if (resolved.status === "ok") return { canonicalKey: resolved.canonicalKey, repo: resolved.repo };
+  }
+  return null;
+}
+
+function repoIdentityMatches(a, b) {
+  if (!a || !b) return false;
+  if (a.canonicalKey && b.canonicalKey) return a.canonicalKey.toLowerCase() === b.canonicalKey.toLowerCase();
+  if (a.repo && b.repo) return a.repo.toLowerCase() === b.repo.toLowerCase();
+  return false;
+}
+
+async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}) {
+  const home = options.home || homeDir();
+  const cwd = String(hookData?.cwd || "").trim() || process.cwd();
+  const currentRepo = resolveGitRepoIdentity(cwd);
+  if (currentRepo.status !== "ok") {
+    if (currentRepo.status === "ambiguous") {
+      logHookError(`memory skip ${PROVIDER}: ${currentRepo.reason}`);
+    }
+    return { uploaded: 0, skippedUnchanged: 0, errors: 0, skippedReason: currentRepo.reason };
+  }
+
+  const codexHome = options.codexHome || process.env.CODEX_HOME || join(home, ".codex");
+  const summariesDir = join(codexHome, "memories", "rollout_summaries");
+  if (!existsSync(summariesDir)) {
+    return { uploaded: 0, skippedUnchanged: 0, errors: 0, skippedReason: "rollout_summaries_missing" };
+  }
+  let realSummariesDir = summariesDir;
+  try {
+    realSummariesDir = realpathSync(summariesDir);
+  } catch {
+    return { uploaded: 0, skippedUnchanged: 0, errors: 0, skippedReason: "rollout_summaries_unreadable" };
+  }
+
+  const sourceId = computeSourceId(PROVIDER, realSummariesDir, home);
+  return await syncMemoryCandidates({
+    provider: PROVIDER,
+    sourceId,
+    baseUrl,
+    apiKey,
+    home,
+    redactText,
+    log: logHookError,
+    uploadFn: options.uploadFn,
+    collectCandidates: () => {
+      const { files, skipped } = collectRegularMarkdownFiles(realSummariesDir, { recursive: false });
+      for (const item of skipped) {
+        logHookError(`memory skip ${PROVIDER} ${item.relativePath}: ${item.reason}`);
+      }
+      const sessionMapping = readJson(join(home, ".jieli", SESSION_MAPPING_FILE), {});
+      const candidates = [];
+
+      for (const file of files) {
+        const parsed = parseCodexRolloutSummary(file.content);
+        if (!parsed.sanitizedBody) {
+          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: empty_summary_body`);
+          continue;
+        }
+        const threadRepo = parsed.threadId ? lookupCodexSessionRepo(parsed.threadId, sessionMapping) : null;
+        const cwdRepoInfo = parsed.cwd ? resolveGitRepoIdentity(parsed.cwd) : { status: "missing" };
+        if (cwdRepoInfo.status === "ambiguous") {
+          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: cwd_repo_ambiguous`);
+          continue;
+        }
+        const cwdRepo = cwdRepoInfo.status === "ok"
+          ? { canonicalKey: cwdRepoInfo.canonicalKey, repo: cwdRepoInfo.repo }
+          : null;
+
+        if (threadRepo && cwdRepo && !repoIdentityMatches(threadRepo, cwdRepo)) {
+          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: repo_evidence_conflict`);
+          continue;
+        }
+        const candidateRepo = threadRepo || cwdRepo;
+        if (!candidateRepo) {
+          logHookError(`memory skip ${PROVIDER} ${file.relativePath}: insufficient_repo_evidence`);
+          continue;
+        }
+        if (!repoIdentityMatches(candidateRepo, currentRepo)) {
+          continue;
+        }
+
+        candidates.push({
+          repo: currentRepo.repo,
+          repoUrl: currentRepo.repoUrl,
+          relativePath: `rollout_summaries/${file.relativePath}`,
+          kind: "session_summary",
+          memoryType: "session_summary",
+          title: parsed.title || "",
+          summary: "",
+          content: parsed.sanitizedBody,
+          originProviderThreadId: parsed.threadId ? jieliThreadId(parsed.threadId) : "",
+          sourceUpdatedAtMs: timestampMs(parsed.updatedAt) || file.mtimeMs,
+        });
+      }
+      return candidates;
+    },
+  });
 }
 
 async function archiveSyncMain(args) {
@@ -1494,15 +1637,19 @@ async function formatHttpError(response) {
   return `HTTP ${response.status}${suffix}`;
 }
 
-function writeSessionMapping(sessionId, baseUrl, providerThreadId = "", sessionPath = "") {
+function writeSessionMapping(sessionId, baseUrl, providerThreadId = "", sessionPath = "", repo = "", cwd = "", canonicalRepoKey = "") {
   const path = join(homeDir(), ".jieli", SESSION_MAPPING_FILE);
   const mapping = readJson(path, {});
-  mapping[sessionId] = {
+  const entry = {
     provider_thread_id: providerThreadId || jieliThreadId(sessionId),
     base_url: baseUrl.replace(/\/+$/, ""),
     session_path: sessionPath || "",
     updated_at: new Date().toISOString(),
   };
+  if (repo) entry.repo = repo;
+  if (cwd) entry.cwd = cwd;
+  if (canonicalRepoKey) entry.canonical_repo_key = canonicalRepoKey;
+  mapping[sessionId] = entry;
   writeJsonAtomic(path, mapping);
 }
 
@@ -1685,6 +1832,42 @@ function normalizeThreadId(threadId) {
 function quoteShell(value) {
   if (/^[A-Za-z0-9_/:=.,@%+-]+$/.test(value)) return value;
   return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+async function findMain(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Find Jieli threads and memories.");
+    return 0;
+  }
+  try {
+    const command = createCommandRuntime("find", args);
+    const opts = command.opts;
+    const payload = await fetchUnifiedFind(opts._.join(" "), command.baseUrl, command.apiKey, opts, fetchWithTimeout);
+    if ((opts.format || "markdown") === "json") console.log(JSON.stringify(payload, null, 2));
+    else process.stdout.write(formatUnifiedFindMarkdown(payload, command.baseUrl));
+    return 0;
+  } catch (error) {
+    console.error(`find failed: ${formatError(error)}`);
+    return 1;
+  }
+}
+
+async function readMain(args) {
+  if (args.includes("--help") || args.includes("-h")) {
+    console.log("Read a Jieli thread or memory by URL or ID.");
+    return 0;
+  }
+  try {
+    const command = createCommandRuntime("read", args);
+    const opts = command.opts;
+    const target = opts._[0] || "";
+    const content = await fetchUnifiedRead(target, command.baseUrl, command.apiKey, opts, fetchWithTimeout);
+    process.stdout.write(limitOutput(content, intOpt(opts.startLine), intOpt(opts.endLine), intOpt(opts.maxChars, 12000)));
+    return 0;
+  } catch (error) {
+    console.error(`read failed: ${formatError(error)}`);
+    return 1;
+  }
 }
 
 async function readThreadMain(args) {
@@ -1962,9 +2145,12 @@ export {
   decodeTranscriptBytes,
   fetchThreadExport,
   fetchThreads,
+  fetchUnifiedFind,
+  fetchUnifiedRead,
   findSessionTranscript,
   formatError,
   formatThreadsMarkdown,
+  formatUnifiedFindMarkdown,
   isSecretFilePath,
   isCodexRolloutPath,
   limitOutput,
@@ -1979,6 +2165,7 @@ export {
   releaseSyncLock,
   requiredEnv,
   summaryStatsForUpload,
+  syncCodexRolloutSummaries,
   uploadAttachment,
   uploadAttachmentCached,
   uploadAttachmentData,

@@ -10,8 +10,8 @@ Sync your local Google Antigravity (CLI, Desktop 2.0, IDE) coding sessions to [J
 - **Git Provenance & Change Stats**: Tracks Git tree diff statistics and commit provenance for Agent Blame.
 - **Commit Trailers**: `PreToolUse` hook adds `Jieli-Thread` trailers to simple `git commit` commands (can be disabled with `"commit_trailer": false`).
 - **Bundled Skills**:
-  - `jieli-read-thread` — read a known Jieli `/threads/T-...` link or thread ID.
-  - `jieli-find-thread` — search synced Jieli threads and query Git provenance / Agent Blame.
+  - `jieli-read` — read a known Jieli `/threads/T-...` or `/memories/T-...` link or ID.
+  - `jieli-find` — search synced Jieli threads and memories, and query Git provenance / Agent Blame.
   - `handoff` — generate a paste-ready continuation prompt with the current Jieli thread ID.
 
 ## Installation

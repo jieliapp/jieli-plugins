@@ -83,13 +83,13 @@ Both commands upload existing Claude Code and Codex sessions using the configura
 
 ## What It Does
 
-- Syncs Claude Code sessions to Jieli threads.
-- Syncs local Codex sessions to Jieli threads.
+- Syncs Claude Code sessions and project auto-memory to Jieli.
+- Syncs local Codex sessions and attributed rollout summaries to Jieli.
 - Syncs Google Antigravity (`agy`) sessions to Jieli threads.
 - Uploads pasted local images as Jieli attachments.
 - Adds best-effort `Jieli-Thread` trailers to simple Claude Code, Codex, and Antigravity `git commit` commands.
-- Provides the `jieli-read-thread` skill for reading known Jieli thread links or ids.
-- Provides the `jieli-find-thread` skill for searching synced Jieli threads by keywords, repo, file, topic, or clues.
+- Provides the `jieli-read` skill for reading known Jieli thread or memory links and ids.
+- Provides the `jieli-find` skill for searching synced Jieli threads and memories by keywords, repo, file, topic, or type.
 - Provides the `handoff` skill for creating a paste-ready continuation prompt for a fresh agent, including the current Jieli thread id and URL when available.
 - Redacts common secrets before upload.
 
