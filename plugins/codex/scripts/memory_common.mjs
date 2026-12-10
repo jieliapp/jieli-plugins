@@ -2,12 +2,15 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   statSync,
@@ -16,6 +19,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 
 export const MAX_MEMORY_FILE_BYTES = 512 * 1024;
 const MEMORY_LOCK_TTL_SECONDS = 60;
@@ -236,7 +240,13 @@ export function collectRegularMarkdownFiles(rootDir, options = {}) {
         continue;
       }
       if (lst.size > maxBytes) {
-        skipped.push({ relativePath: relPath, reason: "file_too_large" });
+        skipped.push({
+          relativePath: relPath,
+          reason: "file_too_large",
+          size: lst.size,
+          maxBytes,
+          signature: `${lst.dev}:${lst.ino}:${lst.size}:${lst.mtimeMs}:${lst.ctimeMs}`,
+        });
         continue;
       }
       if (options.metadataOnly) {
@@ -266,6 +276,101 @@ export function collectRegularMarkdownFiles(rootDir, options = {}) {
 
   walk(realRoot);
   return { files, skipped, realRoot };
+}
+
+export function readRegularFileSafe(fullPath, expectedSignature = "", maxBytes = MAX_MEMORY_FILE_BYTES) {
+  let fd;
+  try {
+    const flags = (constants.O_RDONLY || 0) | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
+    fd = openSync(fullPath, flags);
+    const matches = () => {
+      const stat = fstatSync(fd);
+      if (!stat.isFile() || stat.size > maxBytes) return false;
+      if (expectedSignature) {
+        return expectedSignature === `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+      }
+      return true;
+    };
+    if (!matches()) return null;
+    const content = readFileSync(fd, "utf8");
+    return matches() ? content : null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+export function readHeadLinesBounded(filePath, options = {}, onLine = null) {
+  const maxLines = Number.isInteger(options.maxLines) && options.maxLines > 0 ? options.maxLines : 40;
+  const maxBytes = Number.isInteger(options.maxBytes) && options.maxBytes > 0 ? options.maxBytes : 256 * 1024;
+  let fd;
+  try {
+    const flags = (constants.O_RDONLY || 0) | (constants.O_NOFOLLOW || 0) | (constants.O_NONBLOCK || 0);
+    fd = openSync(filePath, flags);
+    const stat = fstatSync(fd);
+    if (!stat.isFile()) return onLine ? null : [];
+
+    const chunkSize = Math.min(8192, maxBytes);
+    const buffer = Buffer.allocUnsafe(chunkSize);
+    const decoder = new StringDecoder("utf8");
+    const collected = onLine ? null : [];
+    let bytesReadTotal = 0;
+    let linesSeen = 0;
+    let carry = "";
+
+    while (bytesReadTotal < maxBytes && linesSeen < maxLines) {
+      const toRead = Math.min(chunkSize, maxBytes - bytesReadTotal);
+      const n = readSync(fd, buffer, 0, toRead, null);
+      if (n <= 0) break;
+      bytesReadTotal += n;
+      carry += decoder.write(buffer.subarray(0, n));
+
+      let nlIdx = carry.indexOf("\n");
+      while (nlIdx >= 0 && linesSeen < maxLines) {
+        const line = carry.slice(0, nlIdx).replace(/\r$/, "");
+        carry = carry.slice(nlIdx + 1);
+        linesSeen += 1;
+        if (onLine) {
+          const hit = onLine(line);
+          if (hit !== undefined && hit !== null) return hit;
+        } else {
+          collected.push(line);
+        }
+        nlIdx = carry.indexOf("\n");
+      }
+    }
+
+    if (linesSeen < maxLines) {
+      carry += decoder.end();
+      const remaining = carry.replace(/\r$/, "");
+      if (remaining) {
+        if (onLine) {
+          const hit = onLine(remaining);
+          if (hit !== undefined && hit !== null) return hit;
+        } else {
+          collected.push(remaining);
+        }
+      }
+    }
+    return onLine ? null : collected;
+  } catch {
+    return onLine ? null : [];
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // ignore
+      }
+    }
+  }
 }
 
 export function parseMarkdownFrontmatter(raw) {
@@ -459,13 +564,59 @@ export async function syncMemoryCandidates({
     const safeSource = String(sourceId || "default").replace(/[^A-Za-z0-9_-]/g, "");
     const manifestPath = join(home, ".jieli", "memory-manifests", `${scopeKey}-${provider}-${safeSource}.json`);
     const scope = readJsonSafe(manifestPath, {});
-    const resolvedCandidates = typeof collectCandidates === "function" ? await collectCandidates() : candidates;
+    const oversizedLogs =
+      scope.__oversized_logs && typeof scope.__oversized_logs === "object" && !Array.isArray(scope.__oversized_logs)
+        ? { ...scope.__oversized_logs }
+        : {};
     let dirty = false;
+
+    const hasPreviousSyncedVersion = (relativePath, repo = "") => {
+      if (repo) {
+        const key = `${repo.toLowerCase()}|${provider}|${sourceId}|${relativePath}`;
+        if (scope[key]?.public_id) return true;
+      }
+      for (const [key, entry] of Object.entries(scope)) {
+        if (key.startsWith("__") || !entry || typeof entry !== "object") continue;
+        if (entry.relative_path === relativePath && entry.provider === provider && entry.source_id === sourceId && entry.public_id) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const reportSkipped = (item, repo = "") => {
+      if (!item || !item.relativePath) return;
+      if (item.reason === "file_too_large") {
+        const sig = item.signature || `${item.size || 0}:${item.maxBytes || MAX_MEMORY_FILE_BYTES}`;
+        if (oversizedLogs[item.relativePath] === sig) {
+          return;
+        }
+        oversizedLogs[item.relativePath] = sig;
+        scope.__oversized_logs = oversizedLogs;
+        dirty = true;
+        const statusNote = hasPreviousSyncedVersion(item.relativePath, repo) ? "previous_version_kept" : "not_uploaded";
+        const details =
+          Number.isFinite(item.size) && Number.isFinite(item.maxBytes)
+            ? ` (${item.size} bytes > ${item.maxBytes} bytes limit, ${statusNote})`
+            : ` (${statusNote})`;
+        log(`memory skip ${provider} ${item.relativePath}: file_too_large${details}`);
+        return;
+      }
+      log(`memory skip ${provider} ${item.relativePath}: ${item.reason}`);
+    };
+
+    const resolvedCandidates =
+      typeof collectCandidates === "function" ? await collectCandidates({ reportSkipped }) : candidates;
 
     for (const candidate of resolvedCandidates) {
       const entryKey = `${candidate.repo.toLowerCase()}|${provider}|${sourceId}|${candidate.relativePath}`;
       const existing = scope[entryKey];
       if (candidate.signature && existing?.public_id && existing.signature === candidate.signature) {
+        if (Object.prototype.hasOwnProperty.call(oversizedLogs, candidate.relativePath)) {
+          delete oversizedLogs[candidate.relativePath];
+          scope.__oversized_logs = oversizedLogs;
+          dirty = true;
+        }
         skippedUnchanged += 1;
         continue;
       }
@@ -482,6 +633,11 @@ export async function syncMemoryCandidates({
         .digest("hex");
       if (existing && (existing.sync_hash || existing.content_hash) === syncHash && existing.public_id) {
         if (candidate.signature) { existing.signature = candidate.signature; dirty = true; }
+        if (Object.prototype.hasOwnProperty.call(oversizedLogs, candidate.relativePath)) {
+          delete oversizedLogs[candidate.relativePath];
+          scope.__oversized_logs = oversizedLogs;
+          dirty = true;
+        }
         skippedUnchanged += 1;
         continue;
       }
@@ -518,6 +674,10 @@ export async function syncMemoryCandidates({
           relative_path: candidate.relativePath,
           synced_at: new Date().toISOString(),
         };
+        if (Object.prototype.hasOwnProperty.call(oversizedLogs, candidate.relativePath)) {
+          delete oversizedLogs[candidate.relativePath];
+          scope.__oversized_logs = oversizedLogs;
+        }
         dirty = true;
         uploaded += 1;
       } catch (error) {

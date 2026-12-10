@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
@@ -254,6 +254,79 @@ test("Codex rollout summary parser handles unknown keys, strips bulleted/bolded 
     const body = state.memoryUploads[0].body.content;
     assert.doesNotMatch(body, /\/Users\/secret\//);
     assert.match(body, /Actual summary insight/);
+  } finally {
+    await close(server);
+  }
+});
+
+test("Codex oversized rollout summary logs once per file change with size, limit, and previous_version_kept status", async () => {
+  const { MAX_MEMORY_FILE_BYTES } = await import("../../../scripts/memory-common.mjs");
+  const tmp = makeTempDir("jieli-codex-oversize-");
+  const home = join(tmp, "home");
+  const codexHome = join(home, ".codex");
+  const summariesDir = join(codexHome, "memories", "rollout_summaries");
+  const repoDir = join(tmp, "repo");
+  mkdirSync(summariesDir, { recursive: true });
+  mkdirSync(repoDir, { recursive: true });
+  initGitRepo(repoDir, "https://github.com/example/widget.git");
+
+  const summaryFile = join(summariesDir, "2026-11-29-summary.md");
+  writeFileSync(
+    summaryFile,
+    [
+      "thread_id: 019a0000-0000-7000-8000-000000000099",
+      `cwd: ${repoDir}`,
+      "updated_at: 2026-11-29T10:00:00Z",
+      "",
+      "# Small initial summary",
+      "",
+      "Valid content.",
+    ].join("\n"),
+  );
+
+  const { server, state } = createMockJieliServer();
+  const baseUrl = await listen(server);
+  const syncScript = join(pluginRoot, "scripts", "sync.mjs");
+  const hookLogPath = join(home, ".jieli", "hooks.log");
+  try {
+    const env = {
+      ...process.env,
+      HOME: home,
+      CODEX_HOME: codexHome,
+      JIELI_API_KEY: "jieli_codex_big_12345678901234567890",
+      JIELI_BASE_URL: baseUrl,
+      JIELI_DEVICE_ID: "dev-codex-big",
+    };
+
+    const r1 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s1", cwd: repoDir }),
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.equal(state.memoryUploads.length, 1);
+
+    // Grow file beyond 512 KiB
+    const bigSize = MAX_MEMORY_FILE_BYTES + 64;
+    writeFileSync(summaryFile, "z".repeat(bigSize));
+    const r2 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s2", cwd: repoDir }),
+    });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(state.memoryUploads.length, 1);
+
+    const log2 = readFileSync(hookLogPath, "utf8");
+    assert.equal((log2.match(/2026-11-29-summary\.md: file_too_large/g) || []).length, 1);
+    assert.match(log2, new RegExp(`2026-11-29-summary\\.md: file_too_large \\(${bigSize} bytes > ${MAX_MEMORY_FILE_BYTES} bytes limit, previous_version_kept\\)`));
+
+    // Unchanged rerun must not log again
+    const r3 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s3", cwd: repoDir }),
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    const log3 = readFileSync(hookLogPath, "utf8");
+    assert.equal((log3.match(/2026-11-29-summary\.md: file_too_large/g) || []).length, 1);
   } finally {
     await close(server);
   }

@@ -1434,3 +1434,129 @@ test("Claude memory security regressions: ignores repo .claude/settings.json aut
     await close(server);
   }
 });
+
+test("Claude memory incremental cache, bounded transcript head scan, and deduplicated oversized skip logs", async () => {
+  const { readHeadLinesBounded, MAX_MEMORY_FILE_BYTES } = await import("../../../scripts/memory-common.mjs");
+  const tmp = makeTempDir("jieli-claude-perf-");
+  const home = join(tmp, "home");
+  const claudeDir = join(home, ".claude");
+  const repoDir = join(tmp, "repo");
+  const otherRepoDir = join(tmp, "other-repo");
+  mkdirSync(repoDir, { recursive: true });
+  mkdirSync(otherRepoDir, { recursive: true });
+
+  const gitExec = (cwd, args) => {
+    const res = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(res.status, 0, res.stderr || res.stdout);
+  };
+  gitExec(repoDir, ["init"]);
+  gitExec(repoDir, ["remote", "add", "origin", "https://github.com/example/widget.git"]);
+  gitExec(otherRepoDir, ["init"]);
+  gitExec(otherRepoDir, ["remote", "add", "origin", "https://github.com/example/other.git"]);
+
+  const realRepoDir = (await import("node:fs")).realpathSync(repoDir);
+  const projectDir = join(claudeDir, "projects", realRepoDir.replace(/[^A-Za-z0-9-]/g, "-"));
+  const memoryDir = join(projectDir, "memory");
+  mkdirSync(memoryDir, { recursive: true });
+
+  // Large 1.5 MiB sibling transcript where line 1 already identifies otherRepoDir;
+  // readHeadLinesBounded must stop immediately without reading the entire file.
+  const hugeTranscript = join(projectDir, "sess-big-origin.jsonl");
+  writeFileSync(
+    hugeTranscript,
+    `${JSON.stringify({ type: "user", cwd: otherRepoDir })}\n${"x".repeat(1536 * 1024)}\n`,
+  );
+  let visitedLines = 0;
+  const hit = readHeadLinesBounded(hugeTranscript, { maxLines: 40, maxBytes: 64 * 1024 }, (line) => {
+    visitedLines += 1;
+    return JSON.parse(line).cwd;
+  });
+  assert.equal(hit, otherRepoDir);
+  assert.equal(visitedLines, 1, "bounded reader must stop on first match");
+
+  // Conflict file referencing the huge transcript -> skipped via bounded scan.
+  writeFileSync(
+    join(memoryDir, "from-other.md"),
+    "---\nname: Other Repo\nmetadata:\n  originSessionId: sess-big-origin\n---\nMust skip.\n",
+  );
+  // Normal file that will later grow past 512 KiB.
+  const growingFile = join(memoryDir, "growing.md");
+  writeFileSync(growingFile, "# Growing\n\nInitial valid content.\n");
+  // Brand-new oversized file (never synced before).
+  const brandNewBig = join(memoryDir, "brand-new-big.md");
+  const initialBigBytes = MAX_MEMORY_FILE_BYTES + 17;
+  writeFileSync(brandNewBig, "a".repeat(initialBigBytes));
+
+  const { server, state } = createMockJieliServer();
+  const baseUrl = await listen(server);
+  const syncScript = join(pluginRoot, "scripts", "sync.mjs");
+  const hookLogPath = join(home, ".jieli", "hooks.log");
+  try {
+    const env = {
+      ...process.env,
+      HOME: home,
+      CLAUDE_CONFIG_DIR: claudeDir,
+      JIELI_API_KEY: "jieli_perf_key_12345678901234567890",
+      JIELI_BASE_URL: baseUrl,
+      JIELI_DEVICE_ID: "dev-perf",
+    };
+
+    // Run 1: uploads growing.md, skips from-other.md (conflict) and brand-new-big.md (not_uploaded).
+    const r1 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s1", cwd: repoDir }),
+    });
+    assert.equal(r1.status, 0, r1.stderr);
+    assert.deepEqual(state.memoryUploads.map((u) => u.body.relative_path), ["growing.md"]);
+
+    const log1 = readFileSync(hookLogPath, "utf8");
+    const brandNewMatches1 = log1.match(/brand-new-big\.md: file_too_large/g) || [];
+    assert.equal(brandNewMatches1.length, 1);
+    assert.match(log1, new RegExp(`brand-new-big\\.md: file_too_large \\(${initialBigBytes} bytes > ${MAX_MEMORY_FILE_BYTES} bytes limit, not_uploaded\\)`));
+
+    // Run 2 (nothing changed): no uploads, no duplicate file_too_large log.
+    const r2 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s2", cwd: repoDir }),
+    });
+    assert.equal(r2.status, 0, r2.stderr);
+    assert.equal(state.memoryUploads.length, 1);
+    const log2 = readFileSync(hookLogPath, "utf8");
+    assert.equal((log2.match(/brand-new-big\.md: file_too_large/g) || []).length, 1, "unchanged oversized file must not spam logs");
+
+    // Now grow previously synced growing.md past 512 KiB -> logs once with previous_version_kept.
+    const grownBytes = MAX_MEMORY_FILE_BYTES + 128;
+    writeFileSync(growingFile, "b".repeat(grownBytes));
+    const r3 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s3", cwd: repoDir }),
+    });
+    assert.equal(r3.status, 0, r3.stderr);
+    assert.equal(state.memoryUploads.length, 1, "oversized update must not upload");
+    const log3 = readFileSync(hookLogPath, "utf8");
+    assert.match(log3, new RegExp(`growing\\.md: file_too_large \\(${grownBytes} bytes > ${MAX_MEMORY_FILE_BYTES} bytes limit, previous_version_kept\\)`));
+
+    // Repeat while unchanged -> still only 1 log entry for growing.md.
+    const r4 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s4", cwd: repoDir }),
+    });
+    assert.equal(r4.status, 0, r4.stderr);
+    const log4 = readFileSync(hookLogPath, "utf8");
+    assert.equal((log4.match(/growing\.md: file_too_large/g) || []).length, 1);
+
+    // Modify growing.md again (still oversized, different size) -> logs updated size once.
+    const grownBytes2 = MAX_MEMORY_FILE_BYTES + 256;
+    writeFileSync(growingFile, "c".repeat(grownBytes2));
+    const r5 = await runNode([syncScript, "--trigger", "stop", "--jieli-hook"], {
+      env,
+      input: JSON.stringify({ session_id: "s5", cwd: repoDir }),
+    });
+    assert.equal(r5.status, 0, r5.stderr);
+    const log5 = readFileSync(hookLogPath, "utf8");
+    assert.equal((log5.match(/growing\.md: file_too_large/g) || []).length, 2);
+    assert.match(log5, new RegExp(`growing\\.md: file_too_large \\(${grownBytes2} bytes > ${MAX_MEMORY_FILE_BYTES} bytes limit, previous_version_kept\\)`));
+  } finally {
+    await close(server);
+  }
+});

@@ -26,9 +26,12 @@ import {
   encodeClaudeProjectPath,
   normalizeRepoFromUrl,
   parseMarkdownFrontmatter,
+  readHeadLinesBounded,
   readJsonSafe,
+  readRegularFileSafe,
   resolveGitRepoIdentity,
   syncMemoryCandidates,
+  writeJsonAtomicSafe,
 } from "./memory_common.mjs";
 import {
   fetchUnifiedFind,
@@ -554,7 +557,7 @@ async function resolveClaudeMemoryDirectory(hookData, repoInfo, home = homeDir()
     if (seen.has(realDir)) continue;
     seen.add(realDir);
     if (!fallbackDir) fallbackDir = realDir;
-    const { files } = collectRegularMarkdownFiles(realDir);
+    const { files } = collectRegularMarkdownFiles(realDir, { metadataOnly: true });
     if (files.length > 0) {
       return { status: "ok", dir: realDir, isCustom: false };
     }
@@ -576,21 +579,26 @@ function lookupClaudeOriginSessionRepo(originSessionId, memoryDir, home = homeDi
   if (!memoryDir) return null;
   const siblingTranscript = join(dirname(memoryDir), `${cleanId}.jsonl`);
   if (existsSync(siblingTranscript)) {
-    try {
-      const lines = readFileSync(siblingTranscript, "utf8").split(/\r?\n/).slice(0, 40);
-      for (const line of lines) {
-        if (!line.trim()) continue;
-        const parsed = JSON.parse(line);
-        if (typeof parsed?.cwd === "string" && parsed.cwd.trim()) {
-          const originRepo = resolveGitRepoIdentity(parsed.cwd.trim());
-          if (originRepo.status === "ok") {
-            return { canonicalKey: originRepo.canonicalKey, repo: originRepo.repo };
+    const found = readHeadLinesBounded(
+      siblingTranscript,
+      { maxLines: 40, maxBytes: 256 * 1024 },
+      (line) => {
+        if (!line.trim()) return undefined;
+        try {
+          const parsed = JSON.parse(line);
+          if (typeof parsed?.cwd === "string" && parsed.cwd.trim()) {
+            const originRepo = resolveGitRepoIdentity(parsed.cwd.trim());
+            if (originRepo.status === "ok") {
+              return { canonicalKey: originRepo.canonicalKey, repo: originRepo.repo };
+            }
           }
+        } catch {
+          // ignore malformed/truncated line and continue scanning up to limit
         }
-      }
-    } catch {
-      // missing or unreadable origin transcript does not block sync
-    }
+        return undefined;
+      },
+    );
+    if (found) return found;
   }
   return null;
 }
@@ -624,17 +632,53 @@ async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}
     redactText,
     log: logHookError,
     uploadFn: options.uploadFn,
-    collectCandidates: () => {
-      const { files, skipped } = collectRegularMarkdownFiles(memDirResult.dir);
+    collectCandidates: ({ reportSkipped }) => {
+      const { files, skipped } = collectRegularMarkdownFiles(memDirResult.dir, { metadataOnly: true });
       for (const item of skipped) {
-        logHookError(`memory skip ${PROVIDER} ${item.relativePath}: ${item.reason}`);
+        reportSkipped(item, repoInfo.repo);
       }
+      const cachePath = join(home, ".jieli", "memory-manifests", `claude-meta-v1-${sourceId}.json`);
+      const previous = readJson(cachePath, {});
+      const metaCache = Object.create(null);
+      const originRepoCache = new Map();
+      let cacheChanged = false;
       const candidates = [];
+
       for (const file of files) {
-        const fm = parseMarkdownFrontmatter(file.content);
-        const rawOriginSessionId = String(fm.metadata.originSessionId || fm.fields.originSessionId || "").trim();
-        const originSessionId = isSafeSessionId(claudeSessionId(rawOriginSessionId)) ? rawOriginSessionId : "";
-        const originRepo = originSessionId ? lookupClaudeOriginSessionRepo(originSessionId, memDirResult.isCustom ? null : memDirResult.dir, home) : null;
+        let meta = previous[file.relativePath];
+        let body;
+        if (meta?.signature !== file.signature) {
+          const content = readRegularFileSafe(file.fullPath, file.signature);
+          if (content === null) continue;
+          const empty = !content.trim();
+          const fm = empty ? { fields: {}, metadata: {} } : parseMarkdownFrontmatter(content);
+          const rawOriginSessionId = String(fm.metadata.originSessionId || fm.fields.originSessionId || "").trim();
+          const originSessionId = isSafeSessionId(claudeSessionId(rawOriginSessionId)) ? rawOriginSessionId : "";
+          meta = {
+            signature: file.signature,
+            empty,
+            originSessionId,
+            memoryType: String(fm.metadata.type || fm.fields.type || "").trim(),
+            title: String(fm.fields.name || "").trim(),
+            summary: String(fm.fields.description || "").trim(),
+          };
+          body = content;
+          cacheChanged = true;
+        }
+        metaCache[file.relativePath] = meta;
+        if (meta.empty) continue;
+
+        const originSessionId = meta.originSessionId || "";
+        let originRepo = null;
+        if (originSessionId) {
+          if (!originRepoCache.has(originSessionId)) {
+            originRepoCache.set(
+              originSessionId,
+              lookupClaudeOriginSessionRepo(originSessionId, memDirResult.isCustom ? null : memDirResult.dir, home),
+            );
+          }
+          originRepo = originRepoCache.get(originSessionId);
+        }
         if (memDirResult.isCustom && (!originRepo?.canonicalKey || originRepo.canonicalKey !== repoInfo.canonicalKey)) {
           logHookError(`memory skip ${PROVIDER} ${file.relativePath}: custom_dir_origin_unverified`);
           continue;
@@ -654,13 +698,17 @@ async function syncClaudeProjectMemories(hookData, baseUrl, apiKey, options = {}
           repoUrl: repoInfo.repoUrl,
           relativePath: file.relativePath,
           kind: isIndex ? "index" : "topic",
-          memoryType: String(fm.metadata.type || fm.fields.type || "").trim(),
-          title: String(fm.fields.name || "").trim(),
-          summary: String(fm.fields.description || "").trim(),
-          content: file.content,
+          memoryType: meta.memoryType || "",
+          title: meta.title || "",
+          summary: meta.summary || "",
+          signature: file.signature,
+          readContent: () => body ?? readRegularFileSafe(file.fullPath, file.signature) ?? "",
           originProviderThreadId: originSessionId ? jieliThreadId(originSessionId) : "",
           sourceUpdatedAtMs: file.mtimeMs,
         });
+      }
+      if (cacheChanged || Object.keys(previous).length !== Object.keys(metaCache).length) {
+        writeJsonAtomicSafe(cachePath, metaCache);
       }
       return candidates;
     },

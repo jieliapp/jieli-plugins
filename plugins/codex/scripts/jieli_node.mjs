@@ -553,10 +553,10 @@ async function syncCodexRolloutSummaries(hookData, baseUrl, apiKey, options = {}
     redactText,
     log: logHookError,
     uploadFn: options.uploadFn,
-    collectCandidates: () => {
+    collectCandidates: ({ reportSkipped }) => {
       const { files, skipped } = collectRegularMarkdownFiles(realSummariesDir, { recursive: false, metadataOnly: true });
       for (const item of skipped) {
-        logHookError(`memory skip ${PROVIDER} ${item.relativePath}: ${item.reason}`);
+        reportSkipped({ ...item, relativePath: `rollout_summaries/${item.relativePath}` });
       }
       const sessionMapping = readJson(join(home, ".jieli", SESSION_MAPPING_FILE), {});
       const candidates = [];
